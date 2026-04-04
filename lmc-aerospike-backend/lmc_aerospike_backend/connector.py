@@ -11,6 +11,7 @@ batch_write) critical for bulk KV cache loading performance.
 from typing import List, Optional
 import asyncio
 import logging
+from concurrent.futures import ThreadPoolExecutor
 
 import aerospike
 from aerospike_helpers.batch import records as batch_helpers
@@ -30,6 +31,7 @@ logger = init_logger(__name__)
 _METADATA_BIN = "metadata"
 _KV_DATA_BIN = "kv_data"
 _MAX_BATCH_SIZE = 64
+_READ_PARALLELISM = 4
 
 
 class AerospikeConnector(RemoteConnector):
@@ -68,6 +70,15 @@ class AerospikeConnector(RemoteConnector):
                 "max_conns_per_node": pool_size,
                 "min_conns_per_node": pool_size,
                 "timeout": connect_timeout,
+                "write": {
+                    "total_timeout": 10000,
+                    "socket_timeout": 10000,
+                    "max_retries": 2,
+                },
+                "batch_write": {
+                    "total_timeout": 30000,
+                    "socket_timeout": 10000,
+                },
             },
         }
 
@@ -77,9 +88,15 @@ class AerospikeConnector(RemoteConnector):
         else:
             self._client.connect()
 
+        self._read_pool = ThreadPoolExecutor(
+            max_workers=_READ_PARALLELISM,
+            thread_name_prefix="as-read",
+        )
+
         logger.info(
-            "Aerospike connector initialized: %s:%d ns=%s set=%s pool=%d",
-            host, port, namespace, set_name, pool_size,
+            "Aerospike connector initialized: %s:%d ns=%s set=%s pool=%d "
+            "read_parallelism=%d",
+            host, port, namespace, set_name, pool_size, _READ_PARALLELISM,
         )
 
     def _as_key(self, key: CacheEngineKey) -> tuple:
@@ -189,6 +206,7 @@ class AerospikeConnector(RemoteConnector):
 
     async def close(self) -> None:
         try:
+            self._read_pool.shutdown(wait=False)
             self._client.close()
             logger.info("Closed Aerospike connection")
         except Exception:
@@ -239,48 +257,84 @@ class AerospikeConnector(RemoteConnector):
 
     # -- batched get --
 
+    def _read_shard(self, as_keys: list) -> List[Optional[MemoryObj]]:
+        """Fetch one shard of keys via batch_read on its own connection."""
+        objs: List[Optional[MemoryObj]] = []
+        batch_result = self._client.batch_read(as_keys)
+
+        for batch_record in batch_result.batch_records:
+            if batch_record.result != 0:
+                objs.append(None)
+                continue
+
+            _, _, bins = batch_record.record
+            metadata_bytes = bins.get(_METADATA_BIN)
+            kv_bytes = bins.get(_KV_DATA_BIN)
+
+            if metadata_bytes is None or kv_bytes is None:
+                objs.append(None)
+                continue
+
+            metadata = RemoteMetadata.deserialize(
+                memoryview(metadata_bytes)
+            )
+            memory_obj = self._local_cpu_backend.allocate(
+                metadata.shapes, metadata.dtypes, metadata.fmt,
+            )
+            if memory_obj is None:
+                objs.append(None)
+                continue
+
+            view = memory_obj.byte_array
+            if not isinstance(view, memoryview):
+                view = memoryview(view)
+            if view.format == "B":
+                view[:len(kv_bytes)] = kv_bytes
+            else:
+                view.cast("B")[:len(kv_bytes)] = kv_bytes
+
+            objs.append(memory_obj)
+
+        return objs
+
     def _batched_get_sync(
         self, keys: List[CacheEngineKey],
     ) -> List[Optional[MemoryObj]]:
-        """Bulk fetch using Aerospike batch_read -- single network round trip."""
+        """Bulk fetch using parallel Aerospike batch_reads across multiple
+        threads to saturate network bandwidth (iperf3 showed ~5 Gbps per
+        single TCP stream vs 18+ Gbps with 4 streams)."""
+        import time as _time
+
         as_keys = [self._as_key(k) for k in keys]
+
+        if len(as_keys) <= _MAX_BATCH_SIZE // _READ_PARALLELISM:
+            return self._read_shard(as_keys)
+
+        n = _READ_PARALLELISM
+        shard_size = (len(as_keys) + n - 1) // n
+        shards = [
+            as_keys[i : i + shard_size]
+            for i in range(0, len(as_keys), shard_size)
+        ]
+
+        t0 = _time.perf_counter()
+        futures = [
+            self._read_pool.submit(self._read_shard, shard)
+            for shard in shards
+        ]
+        shard_results = [f.result() for f in futures]
+        elapsed = (_time.perf_counter() - t0) * 1000
+
         all_objs: List[Optional[MemoryObj]] = []
+        for shard_objs in shard_results:
+            all_objs.extend(shard_objs)
 
-        for chunk in self._chunk_list(as_keys, _MAX_BATCH_SIZE):
-            batch_result = self._client.batch_read(chunk)
-
-            for batch_record in batch_result.batch_records:
-                if batch_record.result != 0:
-                    all_objs.append(None)
-                    continue
-
-                _, _, bins = batch_record.record
-                metadata_bytes = bins.get(_METADATA_BIN)
-                kv_bytes = bins.get(_KV_DATA_BIN)
-
-                if metadata_bytes is None or kv_bytes is None:
-                    all_objs.append(None)
-                    continue
-
-                metadata = RemoteMetadata.deserialize(
-                    memoryview(metadata_bytes)
-                )
-                memory_obj = self._local_cpu_backend.allocate(
-                    metadata.shapes, metadata.dtypes, metadata.fmt,
-                )
-                if memory_obj is None:
-                    all_objs.append(None)
-                    continue
-
-                view = memory_obj.byte_array
-                if not isinstance(view, memoryview):
-                    view = memoryview(view)
-                if view.format == "B":
-                    view[:len(kv_bytes)] = kv_bytes
-                else:
-                    view.cast("B")[:len(kv_bytes)] = kv_bytes
-
-                all_objs.append(memory_obj)
+        total_bytes = sum(1.125 for o in all_objs if o is not None)
+        logger.info(
+            "Aerospike parallel batch_read: %d keys, %d shards, "
+            "%.1f ms, ~%.2f GB",
+            len(as_keys), len(shards), elapsed, total_bytes,
+        )
 
         return all_objs
 
@@ -321,29 +375,66 @@ class AerospikeConnector(RemoteConnector):
 
     # -- batched put --
 
+    def _do_batch_write(self, write_records):
+        """Execute a single batch_write and return (succeeded, failed_records).
+
+        failed_records is a list of Write objects that got a retryable error
+        (e.g. DEVICE_OVERLOAD=18).
+        """
+        import time as _time
+
+        batch = batch_helpers.BatchRecords(write_records)
+        t0 = _time.perf_counter()
+        try:
+            self._client.batch_write(batch)
+        except Exception:
+            logger.exception(
+                "Aerospike batch_write EXCEPTION records=%d",
+                len(write_records),
+            )
+            raise
+        elapsed = (_time.perf_counter() - t0) * 1000
+
+        failed_records = []
+        for rec, orig in zip(batch.batch_records, write_records):
+            if rec.result != 0:
+                failed_records.append(orig)
+
+        succeeded = len(write_records) - len(failed_records)
+        if failed_records:
+            codes: dict = {}
+            for rec in batch.batch_records:
+                if rec.result != 0:
+                    codes[rec.result] = codes.get(rec.result, 0) + 1
+            logger.warning(
+                "Aerospike batch_write: %d/%d FAILED (%.1f ms). "
+                "Error codes: %s",
+                len(failed_records), len(write_records), elapsed, codes,
+            )
+        else:
+            logger.info(
+                "Aerospike batch_write OK: %d records, %.1f ms",
+                len(write_records), elapsed,
+            )
+        return succeeded, failed_records
+
     def _batched_put_sync(
         self,
         keys: List[CacheEngineKey],
         memory_objs: List[MemoryObj],
     ) -> None:
-        """Bulk store using Aerospike batch_write -- single network round trip."""
+        """Bulk store using Aerospike batch_write with retry for
+        DEVICE_OVERLOAD (error 18) and other transient failures."""
         import time as _time
 
         pairs = list(zip(keys, memory_objs))
-        total_bytes = 0
 
-        for chunk_idx, chunk in enumerate(
-            self._chunk_list(pairs, _MAX_BATCH_SIZE)
-        ):
+        for chunk in self._chunk_list(pairs, _MAX_BATCH_SIZE):
             write_records = []
             for key, memory_obj in chunk:
                 kv_buf = memory_obj.byte_array
-                if isinstance(kv_buf, memoryview):
-                    kv_bytes = bytes(kv_buf)
-                else:
-                    kv_bytes = bytes(kv_buf)
-
-                total_bytes += len(kv_bytes)
+                kv_bytes = bytes(kv_buf) if isinstance(kv_buf, memoryview) \
+                    else bytes(kv_buf)
 
                 metadata = RemoteMetadata(
                     length=len(kv_bytes),
@@ -363,38 +454,26 @@ class AerospikeConnector(RemoteConnector):
                     )
                 )
 
-            batch = batch_helpers.BatchRecords(write_records)
-            t0 = _time.perf_counter()
-            try:
-                self._client.batch_write(batch)
-            except Exception:
-                logger.exception(
-                    "Aerospike batch_write EXCEPTION chunk=%d records=%d",
-                    chunk_idx, len(write_records),
-                )
-                raise
-            elapsed = (_time.perf_counter() - t0) * 1000
-
-            failed = sum(
-                1 for r in batch.batch_records if r.result != 0
-            )
-            if failed:
-                codes = {}
-                for r in batch.batch_records:
-                    if r.result != 0:
-                        codes[r.result] = codes.get(r.result, 0) + 1
-                logger.warning(
-                    "Aerospike batch_write: %d/%d records FAILED "
-                    "(%.1f ms). Error codes: %s",
-                    failed, len(write_records), elapsed, codes,
-                )
-            else:
+            pending = write_records
+            max_retries = 5
+            for attempt in range(max_retries + 1):
+                _, failed = self._do_batch_write(pending)
+                if not failed:
+                    break
+                if attempt == max_retries:
+                    logger.error(
+                        "Aerospike batch_write: %d records still failed "
+                        "after %d retries -- giving up",
+                        len(failed), max_retries,
+                    )
+                    break
+                backoff = min(0.2 * (2 ** attempt), 2.0)
                 logger.info(
-                    "Aerospike batch_write OK: %d records, "
-                    "%.1f ms, %.1f MB",
-                    len(write_records), elapsed,
-                    total_bytes / (1024 * 1024),
+                    "Retrying %d failed records in %.1fs (attempt %d/%d)",
+                    len(failed), backoff, attempt + 1, max_retries,
                 )
+                _time.sleep(backoff)
+                pending = failed
 
     def support_batched_put(self) -> bool:
         return True

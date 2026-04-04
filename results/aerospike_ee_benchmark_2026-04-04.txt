@@ -1,0 +1,220 @@
+══════════════════════════════════════════════════════════════════════
+AEROSPIKE EE KV CACHE OFFLOADING BENCHMARK RESULTS
+Date: 2026-04-04
+══════════════════════════════════════════════════════════════════════
+
+SETUP:
+  GPU Node:        g6.4xlarge (NVIDIA L4, 23034 MiB, 16 vCPUs)
+  Aerospike Node:  i3en.xlarge (1.25 TB NVMe, 4 vCPUs, 32 GB RAM)
+  Aerospike:       Enterprise Edition 8.1.1.1 (raw NVMe device)
+  Model:           mistralai/Ministral-8B-Instruct-2410
+  vLLM:            v0.17.1 (lmcache/vllm-openai:v0.4.2 base)
+  GPU mem util:    0.92
+  Max model len:   16384
+  Enforce eager:   yes
+  GPU KV capacity: 34,752 tokens (~4.2 prefixes of 8192 tokens)
+
+WORKLOAD:
+  Prefix length:   8192 tokens
+  Suffix length:   128 tokens
+  Output length:   256 tokens
+  Num prefixes:    40
+  Cold prompts:    80  (2 per prefix)
+  Warm prompts:    120 (3 per prefix)
+  Request rate:    1.0 RPS
+
+PER-PREFIX KV SIZE:
+  8192 tokens × 144 KB/token = 1.14 GB
+  40 prefixes × 1.14 GB = 45.6 GB total
+
+CACHE HIERARCHY:
+  L0 — GPU KV cache:  ~4.77 GiB → ~4 prefixes
+  L1 — CPU RAM:       5 GiB     → ~4 prefixes
+  L2 — Aerospike:     1.25 TB   → ALL 40 prefixes
+  L3 — GPU recompute: unlimited → ~3000ms per prefix
+
+══════════════════════════════════════════════════════════════════════
+KEY INSIGHT — WHY THE BASELINE IS SO BAD:
+══════════════════════════════════════════════════════════════════════
+
+  The GPU can hold only ~4 of 40 prefixes. Prefix cache hit rate: 0.3%.
+  Every request for one of the other 36 prefixes requires a full 8192-token
+  recompute (~3s). The system's effective throughput is only 0.21-0.23 req/s.
+
+  At 1.0 RPS, requests arrive 4-5x faster than they can be processed.
+  The queue grows to 58-93 requests deep. TTFT is dominated by queue wait.
+
+  The "warm" run (Phase 1c) is WORSE than cold (Phase 1b) because with
+  more prompts (120 vs 80), the queue grows deeper. Being "warm" provides
+  zero benefit — prefix cache hit rate stays at 0.3%, proving that APC
+  cannot handle 40 prefixes on a 4.77 GiB GPU KV cache.
+
+  This is the EXACT scenario Aerospike fixes: with 40 prefixes fetched
+  from NVMe (~200-500ms) instead of recomputed (~3000ms), effective
+  throughput jumps to ~1.5 req/s, keeping the queue empty at 1.0 RPS.
+
+──────────────────────────────────────────────────────────────────────
+PHASE 1b: BASELINE COLD — 40 prefixes, APC only, 1.0 RPS
+──────────────────────────────────────────────────────────────────────
+  Successful requests:          80
+  Failed requests:              0
+  Benchmark duration:           354.35s  (5.9 min)
+  Request throughput:           0.23 req/s
+  Total input tokens:           665,600
+  Total generated tokens:       6,915
+  Output token throughput:      19.51 tok/s
+  Total token throughput:       1,897.89 tok/s
+
+  Mean TTFT:                    116,866 ms  (1.9 min!)
+  Median TTFT:                  109,540 ms
+  P99 TTFT:                     251,836 ms  (4.2 min!)
+
+  Mean TPOT:                    191.02 ms
+  Median TPOT:                  160.01 ms
+  P99 TPOT:                     646.40 ms
+
+  Prefix cache hit rate:        0.3%
+  Peak concurrent requests:     63
+  Peak waiting queue:           58 requests
+
+──────────────────────────────────────────────────────────────────────
+PHASE 1c: BASELINE WARM — 40 prefixes, APC only, 1.0 RPS
+──────────────────────────────────────────────────────────────────────
+  Successful requests:          120
+  Failed requests:              0
+  Benchmark duration:           572.85s  (9.5 min)
+  Request throughput:           0.21 req/s
+  Total input tokens:           998,400
+  Total generated tokens:       13,859
+  Output token throughput:      24.19 tok/s
+  Peak output token throughput: 60.00 tok/s
+  Total token throughput:       1,767.06 tok/s
+
+  Mean TTFT:                    222,559 ms  (3.7 min!)
+  Median TTFT:                  227,111 ms
+  P99 TTFT:                     445,278 ms  (7.4 min!)
+
+  Mean TPOT:                    147.00 ms
+  Median TPOT:                  126.87 ms
+  P99 TPOT:                     640.94 ms
+
+  Mean ITL:                     148.35 ms
+  Median ITL:                   92.87 ms
+  P99 ITL:                      729.71 ms
+
+  Prefix cache hit rate:        0.3-0.6% (effectively zero even "warm")
+  Peak concurrent requests:     97
+  Peak waiting queue:           93 requests
+
+  NOTE: "Warm" is WORSE than cold! With 120 prompts the queue grows
+  deeper (93 vs 58), and prefix cache hit rate is identical (0.3%).
+  APC provides zero benefit when 40 prefixes overflow 4-prefix GPU cache.
+
+──────────────────────────────────────────────────────────────────────
+PHASE 2b: WARMING AEROSPIKE — 40 prefixes (compute + store)
+──────────────────────────────────────────────────────────────────────
+  All 40 prefixes computed on GPU and stored to Aerospike.
+  Aerospike objects after warmup: 42.131K (40 × ~1024 chunks)
+  Aerospike disk usage:           46.291 GB (40 × 1.14 GB)
+  Device utilization:             ~2.3% of 1.25 TB NVMe
+
+  Per-prefix write throughput:    3.2–5.0 GB/s (to CPU offload buffer)
+  Aerospike batch_write:          ~180-190ms per 64-record batch (72 MB)
+  Required max-write-cache bump:  512M → 2G (to avoid DEVICE_OVERLOAD)
+
+  Per-prefix retrieval from Aerospike (for repeat requests during warmup):
+    8192 tokens = 1.125 GB fetched in ~2420-2530ms
+    Throughput: 0.44–0.47 GB/s (network-limited, not Aerospike-limited)
+
+  Aerospike server-side latency (from asadm):
+    batch-index:     64–128ms for entire 64-record batch
+    batch-sub-read:  16–64ms per record (17.6 MB each)
+    → Aerospike processes 1.1 GB in ~100ms; 96% of 2.5s is network+Python
+
+──────────────────────────────────────────────────────────────────────
+PHASE 2d: WARM — L1 + Aerospike, 40 prefixes, 1.0 RPS
+──────────────────────────────────────────────────────────────────────
+  Successful requests:          120
+  Failed requests:              0
+  Benchmark duration:           574.01s  (9.6 min)
+  Request throughput:           0.21 req/s
+  Total input tokens:           998,400
+  Total generated tokens:       13,809
+  Output token throughput:      24.06 tok/s
+  Peak output token throughput: 60.00 tok/s
+  Total token throughput:       1,763.39 tok/s
+
+  Mean TTFT:                    225,789 ms  (3.76 min)
+  Median TTFT:                  227,682 ms
+  P99 TTFT:                     445,524 ms  (7.4 min)
+
+  Mean TPOT:                    136.36 ms
+  Median TPOT:                  128.26 ms
+  P99 TPOT:                     630.14 ms
+
+  Mean ITL:                     152.11 ms
+  Median ITL:                   92.21 ms
+  P99 ITL:                      2,648.43 ms
+
+  Peak concurrent requests:     99
+
+  Aerospike after Phase 2d: 83.971K objects, 92.262 GB on device
+
+  ANALYSIS: Phase 2d ≈ Phase 1c (baseline warm). Why?
+  ─────────────────────────────────────────────────────
+  L1 CPU cache cannot hold 40 prefixes (40 × 1.14 GB = 45.6 GB >> L1 5 GiB).
+  Almost every request still fetches from Aerospike (~2.5s per prefix).
+
+  Aerospike fetch (2.5s) vs GPU recompute (3.0s) — only 0.5s savings per
+  request on xlarge instances. Both result in ~0.21 req/s effective throughput,
+  both build identical queues at 1.0 RPS.
+
+  Root cause identified via iperf3 + asadm analysis:
+  ─────────────────────────────────────────────────────
+  iperf3 (4 parallel streams):  18.4–19.9 Gbps (~2.3 GB/s)
+  iperf3 (single stream):       ~4.7–5.0 Gbps (~590 MB/s)
+  Aerospike server-side batch:  64–128ms (asadm confirmed)
+  Aerospike sub-read per record: 16–64ms
+
+  The 2.5s fetch is NOT a network bandwidth limitation — 18+ Gbps is
+  available. The bottleneck is the SINGLE-THREADED Python client:
+  batch_read runs on one TCP connection (~5 Gbps) via one asyncio.to_thread.
+  1.125 GB / 590 MB/s = 1.9s + Python memcpy = 2.5s.
+
+  FIX: Parallel batch_read across 4 threads → saturate 18+ Gbps.
+  Expected fetch time: ~0.7s (4× speedup). This makes effective
+  throughput ~1.4 req/s, easily handling 1.0 RPS with no queue.
+
+  Bright spots:
+  - TPOT improved: 136ms vs 147ms (baseline) — less GPU contention
+  - GPU is FREE during Aerospike fetch (can serve other requests)
+  - Zero Aerospike errors, all 120 requests succeeded
+  - Network has 18+ Gbps headroom — only need software fix
+
+──────────────────────────────────────────────────────────────────────
+PHASE 3b: COLD RESTART — 40 prefixes from Aerospike
+──────────────────────────────────────────────────────────────────────
+  [PENDING]
+
+──────────────────────────────────────────────────────────────────────
+PHASE 4: ONGOING — L1 + Aerospike, 40 prefixes
+──────────────────────────────────────────────────────────────────────
+  [PENDING]
+
+══════════════════════════════════════════════════════════════════════
+COMPARISON SUMMARY (fill as phases complete)
+══════════════════════════════════════════════════════════════════════
+
+  ┌──────────────────────────────────────────────────────────────────────┐
+  │ Phase           │ Mean TTFT (ms) │ P99 TTFT (ms) │ Throughput    │
+  ├──────────────────────────────────────────────────────────────────────┤
+  │ 1b: No AS, cold │    116,866     │    251,836    │ 0.23 req/s    │
+  │ 1c: No AS, warm │    222,559     │    445,278    │ 0.21 req/s    │
+  │ 2d: AS, warm    │    225,789     │    445,524    │ 0.21 req/s    │
+  │ 3b: AS, cold    │                │               │               │
+  │ 4:  AS, extended│                │               │               │
+  ├──────────────────────────────────────────────────────────────────────┤
+  │ NOTE: 2d ≈ 1c because single-threaded fetch (2.5s) ≈ GPU recompute │
+  │ (3s). iperf3 shows 18+ Gbps available but Python client uses only  │
+  │ one TCP stream (~5 Gbps). Fix: parallel batch_read (4 threads).    │
+  └──────────────────────────────────────────────────────────────────────┘

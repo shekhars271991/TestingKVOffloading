@@ -1,0 +1,10 @@
+FROM lmcache/vllm-openai:v0.4.2
+
+COPY . /tmp/lmc-aerospike-backend/
+
+RUN pip install --no-cache-dir aerospike>=19.0.0 && \
+    pip install --no-cache-dir /tmp/lmc-aerospike-backend/ && \
+    rm -rf /tmp/lmc-aerospike-backend/
+
+# Verify the plugin is importable
+RUN python -c "from lmc_aerospike_backend import AerospikeConnectorAdapter; print('Aerospike plugin OK')"

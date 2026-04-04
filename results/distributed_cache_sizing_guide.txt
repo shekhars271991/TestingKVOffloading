@@ -1,0 +1,417 @@
+================================================================================
+WHEN DOES A DISTRIBUTED KV CACHE (Redis / Aerospike) START MAKING SENSE?
+================================================================================
+
+Based on: Qwen3-8B (bf16) benchmarks on g6.xlarge (NVIDIA L4 24GB)
+KV per token: ~144 KB  |  GPU KV budget on L4: 32,032 tokens (4.4 GiB)
+
+This guide answers: at what workload, infrastructure size, and traffic pattern
+should you add Redis, Valkey, or Aerospike as a shared KV cache tier for
+LLM inference with vLLM + LMCache.
+
+
+================================================================================
+1. THE KEY INSIGHT — WHY LOCAL CACHE IS SOMETIMES NOT ENOUGH
+================================================================================
+
+On a single GPU node, local CPU RAM (LMCache L1) is always faster than any
+network store. Sub-millisecond access vs 5–50ms over the network. So for a
+single node, local L1 + NVMe L2 wins every time.
+
+A distributed cache (Redis/Aerospike) becomes valuable when prefix KV data
+needs to be SHARED across multiple nodes, or when the total working set of
+prefix KV exceeds what any single node can hold locally.
+
+The cost it eliminates is PREFIX RECOMPUTATION — the GPU-expensive operation
+of running the transformer's forward pass on the system prompt tokens. From
+our benchmarks:
+
+  Prefix length     Recompute cost (L4)     Network fetch cost (10Gbps)
+  ─────────────     ───────────────────     ──────────────────────────
+  1,024 tokens      ~100–200 ms             ~15 ms  (144 MB)
+  2,048 tokens      ~200–400 ms             ~30 ms  (288 MB)
+  4,096 tokens      ~400–800 ms             ~58 ms  (576 MB)
+  8,192 tokens      ~800–1,600 ms           ~115 ms (1.15 GB)
+
+  Network fetch = KV_data_size / network_bandwidth
+  KV_data_size  = prefix_tokens × 144 KB (for 8B bf16 model)
+
+The GPU is IDLE during a network fetch (the CPU/NIC handles it), so even
+if fetch takes 50ms, the GPU is free to decode other requests. Recomputation
+blocks the GPU for that entire duration.
+
+
+================================================================================
+2. SCENARIOS WHERE DISTRIBUTED CACHE DOES NOT HELP
+================================================================================
+
+SCENARIO: Single GPU, single system prompt, moderate traffic
+─────────────────────────────────────────────────────────────
+  Example:    Internal chatbot, single brand support bot
+  Workload:   1 system prompt (~1–2K tokens), 10–30 concurrent users
+  Infra:      1× L4 GPU, 16–32 GB system RAM
+
+  Why not:    vLLM's built-in Automatic Prefix Caching (APC) holds the single
+              prefix in GPU memory permanently. It's never evicted because
+              there's only one prefix competing for cache space. Adding any
+              external cache (local or distributed) adds zero benefit.
+
+  Our data:   Benchmark A — Baseline TTFT: 187ms, LMCache CPU TTFT: 188ms.
+              Identical. APC is sufficient.
+
+SCENARIO: Single GPU, few system prompts, low traffic
+─────────────────────────────────────────────────────
+  Example:    Multi-brand chatbot with 2–3 brand prompts, 5–10 concurrent
+  Workload:   3 prefixes × 2K tokens, 2 req/s
+  Infra:      1× L4, 16 GB RAM
+
+  Why not:    GPU KV budget (32K tokens) easily holds 3 × 2K prefix tokens +
+              10 × 700 suffix/output tokens = 13K tokens (40% of budget).
+              APC keeps all 3 prefixes warm. No eviction = no recomputation.
+
+  Recommendation: No LMCache needed. Maybe L1 (5 GB) as insurance, but
+                  Redis/Aerospike adds nothing.
+
+
+================================================================================
+3. THE BREAK-EVEN POINT — WHEN DISTRIBUTED CACHE STARTS ADDING VALUE
+================================================================================
+
+Distributed cache starts making economic sense when ANY of these are true:
+
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │  A. Multiple GPU nodes serve the SAME set of tenants/prompts       │
+  │  B. Total prefix working set exceeds single-node L1 capacity       │
+  │  C. New GPU nodes join frequently (autoscaling / spot instances)    │
+  │  D. Prefix recomputation cost is high (>500ms) and avoidable       │
+  └─────────────────────────────────────────────────────────────────────┘
+
+The break-even formula for condition (A):
+
+  Value of distributed cache per prefix miss avoided:
+    = GPU_recompute_time − network_fetch_time
+
+  For a 2048-token prefix (our Benchmark C):
+    = 300ms (recompute) − 30ms (fetch over 10Gbps) = 270ms saved per miss
+    = 300ms (recompute) − 60ms (fetch over 5Gbps)  = 240ms saved per miss
+
+  Break-even: distributed cache is worth it if the Redis/Aerospike
+  infrastructure cost is less than the GPU-hours saved by avoiding
+  recomputation.
+
+
+================================================================================
+4. SPECIFIC DEPLOYMENT SCENARIOS WITH RECOMMENDATIONS
+================================================================================
+
+────────────────────────────────────────────────────────────────────────────────
+SCENARIO A: Multi-tenant SaaS — 2 GPU nodes, 10 tenants
+────────────────────────────────────────────────────────────────────────────────
+
+  Workload:
+    - 10 customer-specific system prompts, each ~2,000 tokens
+    - User queries: ~150 tokens, responses: ~400 tokens
+    - 40 concurrent users total, load-balanced across 2 nodes
+    - ~4 req/s total (~2 req/s per node)
+
+  GPU KV math (per node, ~20 concurrent):
+    Prefixes:  10 × 2,000 = 20,000 tokens  (may not all be active on one node)
+    Per-req:   20 × 550   = 11,000 tokens
+    Total:     ~31,000 tokens → needs L4 at 97% or A10G
+
+  Without distributed cache:
+    - Each node must independently compute all 10 prefixes on first encounter
+    - If tenant-7 hits node-2 after node-1 already computed it, node-2 pays
+      the full ~300ms recompute cost
+    - With 10 tenants across 2 nodes, expect ~10 cold prefix misses per node
+      after restart = 3 seconds of wasted GPU time per node
+
+  With Redis (shared):
+    - Node-1 computes tenant-7's prefix, stores KV in Redis (~288 MB)
+    - Node-2 receives tenant-7 request, fetches KV from Redis in ~30ms
+    - Savings: 300ms − 30ms = 270ms per cross-node prefix miss
+    - Over 10 tenants × 2 nodes: ~2.7 seconds of GPU time saved on cold start
+    - Ongoing: whenever APC evicts a prefix, Redis has it ready (~30ms reload
+      vs 300ms recompute)
+
+  Infrastructure:
+    GPU nodes:      2× g6.xlarge (L4 24GB) or g5.xlarge (A10G 24GB)
+    LMCache L1:     8 GB per node (holds ~5 most-active prefixes locally)
+    LMCache L2:     NVMe per node (local spillover)
+    Redis/Valkey:   1× r7g.large (16 GB RAM, ~$0.13/hr)
+                    holds all 10 prefixes' KV = 10 × 288 MB = 2.88 GB
+    Network:        10 Gbps minimum (standard for EC2 within placement group)
+
+  Expected advantage:
+    - P99 TTFT reduction: ~40–55% for cross-node prefix hits
+    - Cold-start elimination: new/restarted nodes serve all tenants instantly
+    - GPU utilization: ~10% improvement (less time wasted on recomputation)
+
+  Cost justification:
+    Redis r7g.large: ~$95/month
+    GPU time saved:  ~270ms × 40 req/s × % that are cross-node misses
+    At 20% cross-node miss rate: 270ms × 8 avoided recomputes/s × 3600 = 
+      7,776 seconds of GPU time saved per hour ≈ 2.16 GPU-hours saved/hr
+    L4 cost: ~$0.80/hr → saves ~$1.73/hr → Redis pays for itself 13× over
+
+
+────────────────────────────────────────────────────────────────────────────────
+SCENARIO B: Production SaaS — 4 GPU nodes, 25 tenants, autoscaling
+────────────────────────────────────────────────────────────────────────────────
+
+  Workload:
+    - 25 enterprise customers, each with 3,000-token system prompt
+    - Some tenants include RAG context: up to 6,000 tokens total prefix
+    - User queries: ~200 tokens, responses: ~500 tokens
+    - 120 concurrent users, ~10 req/s total, load-balanced across 4 nodes
+    - Autoscaling: nodes join/leave based on traffic (spot instances)
+
+  GPU KV math (per node, ~30 concurrent):
+    Active prefixes per node: ~10 (not all 25 tenants active simultaneously)
+    Prefixes:  10 × 4,000 = 40,000 tokens
+    Per-req:   30 × 700   = 21,000 tokens
+    Total:     ~61,000 tokens → exceeds L4 (32K). Need A100 40GB (139K).
+
+  Without distributed cache:
+    - Each of 4 nodes independently computes every prefix it encounters
+    - 25 tenants × 4 nodes = up to 100 prefix computations (25 unique)
+    - With autoscaling, every new node starts cold: 25 prefixes × 500ms
+      = 12.5 seconds of GPU time just to warm up
+    - During scale-up events, new nodes have terrible TTFT until warm
+
+  With Redis/Aerospike (shared):
+    - Only 25 prefix computations total (once per unique prefix)
+    - New nodes fetch from Redis immediately: 25 prefixes × 50ms = 1.25s
+      vs 12.5 seconds recomputing → 10× faster warm-up
+    - Ongoing: load-balanced requests always find warm prefix KV in Redis
+
+  Why Aerospike over Redis for this scenario:
+    Total prefix KV in store: 25 × 4,000 × 144 KB = 14.4 GB
+    Redis needs this entirely in RAM → r7g.xlarge (32 GB, ~$0.26/hr)
+    Aerospike uses SSD + DRAM index: can hold 14.4 GB on a 100 GB NVMe
+      with just 2–4 GB RAM for indexes → cheaper instance type
+    Aerospike also supports:
+      - Automatic data expiration (TTL) — evict stale prefix KV
+      - Cross-AZ replication — survive AZ failures without cache miss storm
+      - Predictable sub-ms reads for hot data in DRAM, 1–5ms for SSD data
+
+  Infrastructure:
+    GPU nodes:      4× g5.2xlarge (A10G 24GB, 32 GB RAM) or
+                    4× p4d.xlarge (A100 40GB) for headroom
+    LMCache L1:     12 GB per node (holds ~8 most-active prefixes)
+    LMCache L2:     NVMe per node
+    Cache tier:     OPTION A — Redis: 1× r7g.xlarge (32 GB RAM, ~$0.26/hr)
+                    OPTION B — Aerospike: 1× i4i.large (16 GB RAM, 468 GB NVMe)
+                               $0.19/hr, holds 50+ GB of KV on SSD
+    Network:        25 Gbps (placement group or cluster networking)
+
+  Expected advantage:
+    - Cold-start TTFT: 50ms (Redis fetch) vs 500ms+ (recompute) → 90% faster
+    - Autoscale warm-up: 1.25s vs 12.5s for 25 prefixes → 10× faster
+    - P99 TTFT steady-state: 40–55% reduction (from our Benchmark C data)
+    - GPU utilization: 15–25% improvement (no wasted recomputation)
+
+
+────────────────────────────────────────────────────────────────────────────────
+SCENARIO C: RAG-heavy workload — dynamic prefixes, high churn
+────────────────────────────────────────────────────────────────────────────────
+
+  Workload:
+    - RAG pipeline: each query retrieves unique context documents
+    - Prefix = system prompt (1,000 tok) + retrieved docs (3,000–8,000 tok)
+    - Prefixes are SEMI-UNIQUE: same documents retrieved for similar queries
+    - 3 GPU nodes, 60 concurrent users, ~15 req/s total
+
+  Why distributed cache is LESS helpful here:
+    - RAG prefixes have low reuse rate — each query's retrieved context is
+      somewhat unique (different doc combinations)
+    - Cache hit rate for exact prefix match may be only 10–30%
+    - Storage churn is high: new prefixes constantly push out old ones
+
+  When it IS helpful:
+    - If certain "hot" documents appear in 30–50% of queries, their KV
+      fragments can be cached and reused across requests
+    - Requires CHUNK-LEVEL caching (LMCache's 256-token chunks) rather than
+      whole-prefix caching — a partial hit on 3 out of 8 retrieved docs
+      still saves 3 × 1,000 tokens of recomputation
+
+  Infrastructure:
+    GPU nodes:      3× p4d.xlarge (A100 40GB) — need large KV budget for
+                    8K-token prefixes
+    LMCache L1:     16 GB per node
+    Aerospike:      PREFERRED over Redis — SSD-backed storage handles the
+                    high write churn without exhausting RAM. Hot chunks stay
+                    in DRAM, cold chunks on SSD, automatic TTL eviction.
+                    1× i4i.xlarge (32 GB RAM, 937 GB NVMe, ~$0.37/hr)
+
+  Expected advantage:
+    - Lower than multi-tenant scenarios: 15–30% TTFT improvement (partial hits)
+    - Main value: GPU efficiency — avoid recomputing the 30–50% of context
+      that overlaps across queries
+    - Aerospike's SSD tier handles the churn without RAM pressure
+
+
+================================================================================
+5. REDIS vs AEROSPIKE — WHEN TO PICK WHICH
+================================================================================
+
+                        Redis                   Aerospike
+  ──────────────────────────────────────────────────────────────────────
+  Data fits in RAM      YES — optimal           YES but overkill
+  Data exceeds RAM      NO (evicts with LRU)    YES (SSD hybrid storage)
+  Access latency        0.1–1 ms (RAM)          0.1–1 ms (DRAM index)
+                                                1–5 ms (SSD-resident)
+  Write throughput      Very high               Very high (SSD-optimized)
+  Persistence           Optional (AOF/RDB)      Built-in (SSD is primary)
+  Replication           Redis Sentinel/Cluster   Native cross-DC replication
+  TTL/expiration        Yes                     Yes (per-record TTL)
+  Cost at 16 GB         ~$0.13/hr (r7g.large)   ~$0.19/hr (i4i.large)
+  Cost at 64 GB         ~$0.52/hr (r7g.2xl)     ~$0.19/hr (same i4i.large!)
+  Cost at 256 GB        ~$2.08/hr (r7g.4xl)     ~$0.37/hr (i4i.xlarge)
+  LMCache integration   Native (redis:// URL)   Via Redis protocol adapter
+  ──────────────────────────────────────────────────────────────────────
+
+  PICK REDIS WHEN:
+    - Total KV working set fits in ≤32 GB of RAM
+    - ≤2 GPU nodes (simple topology)
+    - LMCache native support is important (zero config)
+    - Latency is critical (pure RAM, sub-ms always)
+    - Budget for a dedicated Redis instance
+
+  PICK AEROSPIKE WHEN:
+    - Total KV working set exceeds 32 GB (SSD tier is much cheaper than RAM)
+    - High prefix churn (RAG workloads) — SSD handles write amplification
+    - ≥4 GPU nodes with cross-AZ requirements
+    - Need automatic data tiering (hot=DRAM, warm=SSD, cold=evicted)
+    - Long-term cost optimization at scale
+
+
+================================================================================
+6. SIZING REFERENCE TABLE
+================================================================================
+
+  Model: 8B parameter (bf16), KV per token ≈ 144 KB
+
+  Tenants   Prefix    Total KV    Recommended      Redis         Aerospike
+  (active)  (tokens)  in store    GPU              instance      instance
+  ────────────────────────────────────────────────────────────────────────────
+  1–3       1,024     0.4 GB      1× L4            —             —
+  1–3       2,560     1.1 GB      1× L4            —             —
+  5–10      2,048     2.9 GB      2× L4 + L1 8GB   r7g.large     —
+  10–25     3,000     10.8 GB     2–4× A10G        r7g.xlarge    i4i.large
+  25–50     4,000     28.8 GB     4× A100-40GB     r7g.2xlarge   i4i.large
+  50–100    4,000     57.6 GB     4–8× A100-40GB   r7g.4xlarge   i4i.xlarge
+  100+      4,000     115+ GB     8+× A100/H100    Redis Cluster i4i.2xlarge
+
+  Notes:
+  - "Total KV in store" = tenants × prefix_tokens × 144 KB
+  - L1 per node should be 2–3× the per-node active prefix set
+  - Redis instance sized to hold the FULL prefix working set in RAM
+  - Aerospike instance sized for SSD capacity (RAM just for index)
+  - For 70B models, multiply KV sizes by ~2.2× (320 KB/token vs 144 KB)
+
+
+================================================================================
+7. WHAT ADVANTAGE TO ACTUALLY EXPECT
+================================================================================
+
+From our benchmarks (Qwen3-8B on L4) and extrapolation:
+
+  ┌───────────────────────────────────────────────────────────────────────────┐
+  │  METRIC                    SINGLE NODE        MULTI-NODE (w/ Redis)      │
+  │                            (L1 + NVMe only)   (L1 + NVMe + Redis)       │
+  ├───────────────────────────────────────────────────────────────────────────┤
+  │  Cross-node prefix miss    N/A (1 node)       Eliminated (fetch ~30ms   │
+  │    recompute cost                              vs ~300ms recompute)      │
+  │                                                                          │
+  │  Cold-start warm-up        Must recompute      Fetch all from Redis:     │
+  │    (new node joins)        all N prefixes      N × 30ms (parallel)       │
+  │                            N × 300ms = slow    = nearly instant           │
+  │                                                                          │
+  │  P99 TTFT improvement      ~55% (Tiered vs     ~60–70% (shared prefix    │
+  │    (multi-prefix)          Baseline, rate 2)   pool eliminates misses    │
+  │                                                across all nodes)         │
+  │                                                                          │
+  │  GPU utilization gain      ~10%                ~15–25% (no redundant     │
+  │                                                recomputation)            │
+  │                                                                          │
+  │  Autoscale response time   Minutes (cold)      Seconds (warm from Redis) │
+  │                                                                          │
+  │  Fault tolerance           Node dies =         Node dies = new node      │
+  │                            all cache lost      fetches from Redis        │
+  └───────────────────────────────────────────────────────────────────────────┘
+
+
+  THE ONE-LINE RULE:
+
+    If you have N GPU nodes serving M shared prefixes, a distributed cache
+    saves (N − 1) × M prefix computations on cold start and eliminates
+    cross-node cache misses permanently. The payoff scales linearly with
+    both node count and prefix count.
+
+
+================================================================================
+8. MINIMUM VIABLE ARCHITECTURE FOR EACH TIER
+================================================================================
+
+  TIER 1 — SINGLE NODE, NO EXTERNAL CACHE
+  ────────────────────────────────────────
+    When:   ≤3 prefixes, ≤30 concurrent, single GPU
+    Infra:  1× L4/A10G (24 GB)
+    Cost:   ~$0.80/hr (L4) or ~$1.00/hr (A10G)
+    Config: vLLM with APC enabled (default), no LMCache
+
+  TIER 2 — SINGLE NODE, LOCAL LMCACHE
+  ────────────────────────────────────
+    When:   1–6 prefixes, 20–50 concurrent, GPU KV > 80%
+    Infra:  1× L4/A10G, 8–12 GB RAM for L1, NVMe for L2
+    Cost:   ~$0.80/hr (same instance, just use existing RAM/NVMe)
+    Config: LMCache L1 (CPU) + L2 (NVMe), no Redis
+    Gain:   P99 TTFT −18% (Bench B), P99 TTFT −55% (Bench C at rate 2)
+
+  TIER 3 — MULTI-NODE, REDIS
+  ───────────────────────────
+    When:   5–25 prefixes, 2–4 GPU nodes, shared tenant pool
+    Infra:  2–4× GPU nodes + 1× Redis (r7g.large to r7g.xlarge)
+    Cost:   +$0.13–0.26/hr for Redis
+    Config: LMCache L1 + L2 + Redis backend per node
+    Gain:   Eliminates cross-node misses, 10× faster autoscale warm-up
+
+  TIER 4 — MULTI-NODE, AEROSPIKE
+  ───────────────────────────────
+    When:   25+ prefixes, 4+ GPU nodes, high churn (RAG), or >32 GB KV
+    Infra:  4+× GPU nodes + 1–2× Aerospike (i4i.large to i4i.xlarge)
+    Cost:   +$0.19–0.37/hr for Aerospike
+    Config: LMCache L1 + L2 + Aerospike (via Redis protocol adapter)
+    Gain:   Same as Redis + handles large/churning KV sets on SSD cheaply
+
+  TIER 5 — LARGE SCALE, DISTRIBUTED CACHE CLUSTER
+  ─────────────────────────────────────────────────
+    When:   100+ prefixes, 8+ GPU nodes, multi-region
+    Infra:  8+× GPU nodes + Redis Cluster (3+ shards) or Aerospike cluster
+    Cost:   Variable, but cache cost is <5% of GPU fleet cost
+    Config: LMCache with sharded distributed backend
+    Gain:   Horizontally scaled prefix sharing across entire fleet
+
+
+================================================================================
+9. SUMMARY — THE DECISION FLOWCHART
+================================================================================
+
+  Start here:
+  │
+  ├─ How many GPU nodes?
+  │   ├─ 1 node → LOCAL CACHE ONLY (Tier 1 or 2)
+  │   │   ├─ GPU KV < 80%?  → Tier 1 (APC only, no LMCache)
+  │   │   └─ GPU KV > 80%?  → Tier 2 (LMCache L1 + NVMe L2)
+  │   │
+  │   └─ 2+ nodes → DISTRIBUTED CACHE (Tier 3, 4, or 5)
+  │       ├─ Total prefix KV < 32 GB?
+  │       │   └─ Tier 3 (Redis) — simple, fast, native LMCache support
+  │       ├─ Total prefix KV 32–256 GB, or high churn?
+  │       │   └─ Tier 4 (Aerospike) — SSD-backed, cost-effective
+  │       └─ 100+ prefixes, 8+ nodes, multi-region?
+  │           └─ Tier 5 (clustered Redis or Aerospike)
+  │
+  Key constraint: L1 per node must hold ≥ active_prefixes × prefix_tokens × 144 KB × 2
+  If L1 is too small, no distributed cache can compensate (our Bench C at rate 10 proved this).

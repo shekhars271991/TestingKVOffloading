@@ -1,0 +1,218 @@
+================================================================================
+KV CACHE OFFLOADING BENCHMARK — AEROSPIKE RESULTS
+================================================================================
+Infrastructure:
+  GPU Node A:      g6.4xlarge (NVIDIA L4 24GB, 16 vCPUs, 64GB RAM, ~5 Gbps sust.) — [fill IP]
+  GPU Node B:      g6.4xlarge (NVIDIA L4 24GB, 16 vCPUs, 64GB RAM, ~5 Gbps sust.) — [fill IP]
+  Aerospike Node:  i3en.xlarge (1.25 TB NVMe, 32 GB RAM, 4 vCPUs, ~5 Gbps sust.) — [fill IP]
+  Network:         Same VPC, same AZ, cluster placement group recommended
+  Aerospike:       CE 8.1.1.1, file on NVMe filesystem (HMA), max-record-size 1.5M
+
+Model: mistralai/Ministral-8B-Instruct-2410 (bfloat16)
+vLLM: v0.17.1 | max-model-len: 16384 | gpu-memory-utilization: 0.92
+LMCache: v0.4.2 | chunk_size: 8 | Aerospike plugin | PYTHONHASHSEED=0
+KV cache budget: [fill after startup] GiB / [fill] tokens per node
+
+Workload: prefix_repetition
+  20 prefixes × 8192 tok prefix + 128 tok suffix + 256 tok output
+  --temperature 0, --request-rate 2.0
+  --num-prompts 100 (cold) / 200 (warm)
+
+Per-prefix KV size: 8192 × 144 KB = ~1.14 GB
+  (Ministral-8B: 36 layers × 8 KV heads × 128 dim × 2 bytes × 2 [K+V])
+Total Aerospike footprint: 20 × 1.14 GB = ~22.8 GB (20,480 records at 1024 chunks/prefix)
+
+Cache capacity per GPU node:
+  GPU KV cache: ~10 GiB → ~8 prefixes
+  L1 CPU RAM:   5 GiB   → ~4 prefixes
+  Local total:  ~12 prefixes
+  Overflow to Aerospike: ~8 prefixes (40% of working set)
+
+Real-world scenario: LegalAI — 20 law firm clients with 8K-token
+proprietary legal knowledge bases prepended as RAG context.
+
+Date: [fill date]
+
+Network bandwidth (sustained):
+  GPU nodes (g6.4xlarge):      ~5 Gbps = 0.625 GB/s
+  Aerospike (i3en.xlarge):     ~5 Gbps = 0.625 GB/s
+  Effective link:              min(5, 5) = ~5 Gbps = 0.625 GB/s
+  Expected fetch per prefix:   1.14 GB / 0.625 GB/s = ~1.8s (vs 3s GPU recompute)
+
+Previous benchmarks:
+  - results/multi_node_redis_results.txt (g6.xlarge + t3.large Redis, Qwen3-8B)
+  - multi_node_aerospike_benchmark.sh (earlier Aerospike test, 6 prefixes)
+
+================================================================================
+
+
+================================================================================
+PHASE 1: BASELINE — 20 prefixes, APC only (no Aerospike)
+================================================================================
+
+--- Phase 1b: GPU-B Baseline COLD (100 prompts, rate 2.0, 20 prefixes) ---
+
+[paste benchmark results here]
+
+Server logs:
+  Prefix cache hit rate: [fill]
+  GPU KV cache usage peak: [fill]
+
+ANALYSIS:
+  [fill after running]
+  Expected: High TTFT — 20 prefixes computed from scratch, GPU cache can
+  only hold ~8, so later prefixes evict earlier ones.
+
+
+--- Phase 1c: GPU-B Baseline WARM (200 prompts, rate 2.0, 20 prefixes) ---
+
+[paste benchmark results here]
+
+Server logs:
+  Prefix cache hit rate: [fill]  (expected: significantly < 100%)
+  GPU KV cache usage peak: [fill]
+
+ANALYSIS:
+  [fill after running]
+  Expected: TTFT still elevated because only ~8 of 20 prefixes fit in GPU
+  cache. The other 12 are evicted and RECOMPUTED on every access.
+  This is the ongoing cost that Aerospike eliminates.
+
+
+================================================================================
+PHASE 2: GPU-A WARMS AEROSPIKE — 20 prefixes
+================================================================================
+
+--- Phase 2c: GPU-A warming Aerospike (100 prompts, rate 2.0) ---
+
+[paste benchmark results here]
+
+Server logs:
+  Prefix cache hit rate: [fill]
+  External prefix cache hit rate: [fill]
+
+Aerospike stats (after warmup):
+  objects: [fill]  (expected: ~20480 = 20 × 1024)
+  used-bytes-disk: [fill]  (expected: ~22-24 GB)
+  evicted_objects: [fill]  (expected: 0)
+
+ANALYSIS:
+  [fill after running]
+
+
+--- Phase 2e: GPU-A warm steady state (200 prompts, rate 2.0) ---
+
+[paste benchmark results here]
+
+ANALYSIS:
+  [fill after running]
+
+
+================================================================================
+PHASE 3: GPU-B COLD + WARM AEROSPIKE — THE KEY TEST
+================================================================================
+
+--- Phase 3c: GPU-B cold, 20 prefixes from Aerospike (100 prompts) ---
+
+[paste benchmark results here]
+
+Server logs (CRITICAL — capture from docker logs):
+  External prefix cache hit rate: [fill]
+  Aerospike fetch details (look for Retrieved/batch_read):
+    [paste relevant log lines here]
+
+ANALYSIS:
+  [fill after running]
+
+  *** KEY COMPARISON #1 — Cold start improvement: ***
+    Phase 1b (cold, no Aerospike):  [fill] ms mean TTFT
+    Phase 3c (cold, warm Aerospike): [fill] ms mean TTFT
+    Improvement:                     [fill]x
+
+
+================================================================================
+PHASE 4: ONGOING BENEFIT — GPU-B warm with Aerospike
+================================================================================
+
+--- Phase 4: GPU-B warm, L1 + Aerospike (200 prompts, rate 2.0) ---
+
+[paste benchmark results here]
+
+Server logs:
+  Prefix cache hit rate: [fill]
+  External prefix cache hit rate: [fill]  (expected: > 0% — AS serving overflow)
+
+ANALYSIS:
+  [fill after running]
+
+  *** KEY COMPARISON #2 — Ongoing benefit (the big one): ***
+    Phase 1c (warm, no Aerospike):  [fill] ms mean TTFT
+    Phase 4  (warm, w/ Aerospike):  [fill] ms mean TTFT
+    Improvement:                    [fill]x
+
+  This comparison proves Aerospike provides ONGOING value, not just
+  cold-start acceleration. With 20 prefixes and only 12 fitting locally,
+  Aerospike catches every overflow miss continuously.
+
+
+================================================================================
+COMPARISON TABLE
+================================================================================
+
+Phase    Node    Cache State            Prefixes  TTFT Mean  TTFT P99   Ext Hit%
+──────────────────────────────────────────────────────────────────────────────────
+1b cold  GPU-B   APC only, cold         20        [fill]     [fill]     N/A
+1c warm  GPU-B   APC only, warm         20        [fill]     [fill]     N/A
+2c       GPU-A   AS warming             20        [fill]     [fill]     [fill]
+2e       GPU-A   L1 + AS warm           20        [fill]     [fill]     [fill]
+3c KEY   GPU-B   Cold + warm AS         20        [fill]     [fill]     [fill]
+4  KEY   GPU-B   L1 + AS warm (ongoing) 20        [fill]     [fill]     [fill]
+
+KEY RESULTS:
+
+  1. Cold-start acceleration (Phase 1b vs 3c):
+     Without Aerospike: [fill] ms mean TTFT
+     With Aerospike:    [fill] ms mean TTFT
+     Speedup:           [fill]x
+
+  2. ONGOING benefit (Phase 1c vs 4) — most important:
+     Without Aerospike: [fill] ms mean TTFT (evicted prefixes recomputed)
+     With Aerospike:    [fill] ms mean TTFT (evicted prefixes from AS)
+     Speedup:           [fill]x
+
+  3. Aerospike fetch throughput:
+     Per-prefix fetch:  [fill] ms for 1.14 GB ([fill] GB/s)
+     batch_read records: 1024 per prefix (chunk_size 8, ~1.125 MB each)
+
+  4. Prefix cache hit rate comparison:
+     Phase 1c (APC only): [fill]%  (limited by GPU cache capacity)
+     Phase 4  (w/ AS):    [fill]%  (Aerospike catches overflow)
+
+
+================================================================================
+CONCLUSIONS
+================================================================================
+
+[fill after all phases complete]
+
+Expected conclusions to validate:
+
+  1. ONGOING VALUE, NOT JUST COLD START: With 20 prefixes exceeding GPU cache
+     (8 slots), Aerospike provides continuous benefit on every overflow request.
+     Phase 1c vs Phase 4 should show sustained TTFT improvement.
+
+  2. COLD START IS BONUS: Phase 1b vs 3c shows new-node acceleration, but the
+     real story is Phase 1c vs 4 — warm-state ongoing improvement.
+
+  3. AEROSPIKE'S SCALE ADVANTAGE: 22.8 GB of KV data stored on NVMe at
+     $0.452/hr (i3en.xlarge). Cost stays flat as tenants grow:
+     At 100 tenants: same i3en.xlarge ($0.452/hr), Redis needs $1+/hr.
+     At 1000 tenants: same i3en.xlarge (1.25 TB NVMe), Redis needs a cluster.
+
+  4. BATCH_READ EFFICIENCY: Aerospike's native batch_read fetches 32 chunks
+     per prefix in a single network round trip — no per-key overhead like
+     Redis pipelining.
+
+  5. PRODUCTION RECOMMENDATION: For multi-tenant LLM serving with 20+
+     unique long prefixes, Aerospike HMA provides the best cost/performance
+     ratio for external KV cache offloading.

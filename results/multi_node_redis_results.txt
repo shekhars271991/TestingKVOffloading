@@ -1,0 +1,778 @@
+================================================================================
+MULTI-NODE REDIS BENCHMARK RESULTS
+================================================================================
+Infrastructure:
+  GPU Node A:   g6.xlarge (NVIDIA L4 24GB) — ip-172-31-71-168
+  GPU Node B:   g6.xlarge (NVIDIA L4 24GB) — ip-172-31-76-105
+  Redis Node:   t3.large — ip-172-31-91-88 (private)
+  Network:      Same VPC, same AZ (us-east-1)
+
+Model: Qwen/Qwen3-8B (bfloat16)
+vLLM: v0.17.1 | gpu-memory-utilization: 0.92
+KV cache: 4.4 GiB / 32,032 tokens per node
+
+Workload: prefix_repetition
+  Phases 1-5: max-model-len 4096, 6 prefixes × 2048 tok prefix + 128 suffix + 512 output, rate 2.0
+  Phase 6:    max-model-len 16384, 3 prefixes × 8192 tok prefix + 128 suffix + 256 output, rate 0.5
+
+Date: 2026-04-02
+================================================================================
+
+
+================================================================================
+PHASE 1: BASELINE — No Redis, no LMCache (plain vLLM with APC)
+================================================================================
+
+--- Phase 1b: GPU-A Baseline COLD (30 prompts, rate 2.0) ---
+
+Successful requests:                     30
+Failed requests:                         0
+Benchmark duration (s):                  58.84
+Total input tokens:                      65,280
+Total generated tokens:                  14,860
+Request throughput (req/s):              0.51
+Output token throughput (tok/s):         252.53
+Peak output token throughput (tok/s):    360.00
+Peak concurrent requests:                30.00
+Total token throughput (tok/s):          1,361.90
+
+TTFT (ms):  Mean=411.01  Median=282.18   P99=881.54
+TPOT (ms):  Mean=89.16   Median=88.94    P99=91.99
+ITL (ms):   Mean=88.98   Median=88.89    P99=133.90
+
+Server logs:
+  Prefix cache hit rate: 75.0%
+  GPU KV cache usage ramp: 21.1% → 54.8% → 67.2% → 77.7% → 86.5% → 67.6% → 0.0%
+  Preemption: None
+
+ANALYSIS:
+  - APC cold for all 6 prefixes. Mean TTFT (411ms) pulled up by the 6 cold
+    first-encounters (~881ms worst case). Median (282ms) reflects requests
+    that hit already-cached prefixes.
+  - GPU KV peaked at 86.5% — no preemption with 30 prompts at rate 2.0.
+  - Prefix cache hit rate: 75.0% — lower than 82.4% because early requests
+    are all misses (6 prefixes being computed for the first time).
+  - This is the cold-start cost that Redis will eliminate on GPU-B.
+
+
+--- Phase 1c: GPU-A Baseline WARM (60 prompts, rate 2.0) ---
+
+Successful requests:                     60
+Failed requests:                         0
+Benchmark duration (s):                  98.70
+Total input tokens:                      130,560
+Total generated tokens:                  29,986
+Request throughput (req/s):              0.61
+Output token throughput (tok/s):         303.80
+Peak output token throughput (tok/s):    600.00
+Peak concurrent requests:                60.00
+Total token throughput (tok/s):          1,626.55
+
+TTFT (ms):  Mean=360.81  Median=322.17   P99=1001.34
+TPOT (ms):  Mean=113.35  Median=106.25   P99=139.83
+ITL (ms):   Mean=113.30  Median=95.10    P99=267.88
+
+Server logs:
+  Prefix cache hit rate: 82.4%
+  GPU KV cache usage ramp: 29.2% → 60.4% → 79.6% → 99.6% → 99.2% → 99.1%
+                           → 89.4% → 64.0% → 64.5% → 55.6% → 0.0%
+  Preemption: Running=59 Waiting=1 → Running=42 Waiting=16 → Running=35 Waiting=18
+
+ANALYSIS:
+  - APC warm from Phase 1b. All 6 prefixes cached in GPU memory.
+  - GPU KV hit 99.6% — saturated. Preemption kicked in: up to 18 requests
+    waiting while 35 were running. The 60 concurrent requests exceed the L4's
+    KV budget for this workload.
+  - TTFT Mean=361ms is decent, but P99=1001ms — the unlucky 1% of requests
+    waited in the preemption queue for ~1 second.
+  - TPOT degraded: 113ms mean (vs 89ms cold). More concurrent requests =
+    slower decode due to memory bandwidth contention.
+  - ITL P99=268ms — 2.8× the median. Preemption causes decode stalls.
+  - THIS IS THE BASELINE TO BEAT: P99 TTFT ~1000ms, P99 ITL ~268ms.
+
+
+--- Phase 1d: GPU-B Baseline COLD (30 prompts, rate 2.0) ---
+GPU-B: ip-172-31-76-105
+
+Successful requests:                     30
+Failed requests:                         0
+Benchmark duration (s):                  58.42
+Total input tokens:                      65,280
+Total generated tokens:                  14,348
+Request throughput (req/s):              0.51
+Output token throughput (tok/s):         245.61
+Peak output token throughput (tok/s):    360.00
+Peak concurrent requests:                30.00
+Total token throughput (tok/s):          1,363.08
+
+TTFT (ms):  Mean=412.11  Median=306.21   P99=848.43
+TPOT (ms):  Mean=88.42   Median=88.24    P99=91.42
+ITL (ms):   Mean=88.22   Median=87.99    P99=136.69
+
+Server logs:
+  Prefix cache hit rate: 75.0%
+  GPU KV cache usage ramp: 20.2% → 54.6% → 66.8% → 76.1% → 81.7% → 59.2% → 0.0%
+  Preemption: None
+
+ANALYSIS:
+  - Nearly identical to GPU-A cold: TTFT 412ms vs 411ms, P99 848ms vs 882ms.
+  - Confirms: without Redis, BOTH nodes pay the same cold-start cost.
+  - GPU KV peaked at 81.7% (vs GPU-A's 86.5%) — slight variance from
+    Poisson request arrival timing, but same overall pattern.
+
+
+--- Phase 1e: GPU-B Baseline WARM (60 prompts, rate 2.0) ---
+
+Successful requests:                     60
+Failed requests:                         0
+Benchmark duration (s):                  100.94
+Total input tokens:                      130,560
+Total generated tokens:                  29,964
+Request throughput (req/s):              0.59
+Output token throughput (tok/s):         296.85
+Peak output token throughput (tok/s):    600.00
+Peak concurrent requests:                60.00
+Total token throughput (tok/s):          1,590.28
+
+TTFT (ms):  Mean=374.53  Median=330.84   P99=979.59
+TPOT (ms):  Mean=115.41  Median=106.82   P99=160.50
+ITL (ms):   Mean=114.82  Median=95.30    P99=278.41
+
+Server logs:
+  Prefix cache hit rate: 82.4%
+  GPU KV cache usage ramp: 44.0% → 63.6% → 84.0% → 99.7% → 99.9% → 99.8%
+                           → 84.4% → 66.5% → 53.5% → 43.8% → 0.0%
+  Preemption: Running=54 Waiting=6 → Running=40 Waiting=18 → Running=36 Waiting=15
+
+ANALYSIS:
+  - Nearly identical to GPU-A warm: TTFT 375ms vs 361ms, P99 980ms vs 1001ms.
+  - Same preemption pattern: GPU KV hit 99.9%, up to 18 requests waiting.
+  - Confirms: both nodes behave identically under the same workload.
+  - The ~1 second P99 TTFT on both nodes is the target for Redis to beat.
+
+
+================================================================================
+PHASE 2: GPU-A WARMS REDIS — Compute prefixes, store to Redis
+================================================================================
+
+--- Phase 2c: GPU-A warming Redis (30 prompts, rate 2.0) ---
+
+Successful requests:                     30
+Failed requests:                         0
+Benchmark duration (s):                  58.47
+Total input tokens:                      65,280
+Total generated tokens:                  14,411
+Request throughput (req/s):              0.51
+Output token throughput (tok/s):         246.45
+Peak output token throughput (tok/s):    360.00
+Peak concurrent requests:                30.00
+Total token throughput (tok/s):          1,362.84
+
+TTFT (ms):  Mean=446.04  Median=305.73   P99=982.07
+TPOT (ms):  Mean=88.44   Median=88.18    P99=91.84
+ITL (ms):   Mean=88.26   Median=88.02    P99=135.05
+
+Server logs:
+  Prefix cache hit rate: 75.0%
+  External prefix cache hit rate: 0.0%
+  GPU KV cache usage ramp: 28.6% → 47.1% → 62.4% → 73.1% → 80.9% → 83.1% → 0.0%
+  Preemption: None
+  LMCache: Storing 2048-token prefix chunks at ~10 GB/s to L1 + Redis
+  Redis after: 96 keys, 1.88 GB (6 prefixes × 8 chunks × 2 entries)
+
+ANALYSIS:
+  - Cold compute + Redis write-through. TTFT slightly higher than baseline
+    (446ms vs 411ms) due to async Redis store overhead (~3-4ms per chunk).
+  - LMCache hit tokens: 0 for first encounters, 2048 for repeated prefixes.
+  - External prefix cache hit rate: 0.0% — expected, GPU-A has all data in L1
+    and never needs to fetch FROM Redis.
+  - Redis populated with 1.88 GB of prefix KV data (write-through confirmed).
+
+
+--- Phase 2e: GPU-A warm with L1 + Redis (60 prompts, rate 2.0) ---
+
+Successful requests:                     60
+Failed requests:                         0
+Benchmark duration (s):                  99.47
+Total input tokens:                      130,560
+Total generated tokens:                  29,996
+Request throughput (req/s):              0.60
+Output token throughput (tok/s):         301.56
+Peak output token throughput (tok/s):    600.00
+Peak concurrent requests:                60.00
+Total token throughput (tok/s):          1,614.14
+
+TTFT (ms):  Mean=387.74  Median=328.03   P99=1234.59
+TPOT (ms):  Mean=113.56  Median=105.30   P99=146.94
+ITL (ms):   Mean=113.21  Median=94.69    P99=346.76
+
+Server logs:
+  Prefix cache hit rate: 82.4%
+  External prefix cache hit rate: 0.0%
+  GPU KV cache usage peak: 99.8%
+  Preemption: Running=44 Waiting=15 → Running=42 Waiting=1
+  Redis after: 198 keys, 3.91 GB (includes suffix boundary chunks)
+
+ANALYSIS:
+  - Warm L1 + Redis. All prefixes served from L1 (hit tokens: 2048).
+  - TTFT Mean=388ms vs baseline 361ms — ~7% overhead from Redis write-through.
+  - P99 TTFT=1235ms vs baseline 1001ms — preemption rollbacks cause extra
+    LMCache store/retrieve cycles, adding latency under memory pressure.
+  - ITL P99=347ms vs baseline 268ms — same preemption effect.
+  - The "rolled back" warnings show preempted requests being re-stored to
+    LMCache, adding overhead at the tail. This is the cost of Redis write-through
+    under GPU memory pressure.
+
+
+================================================================================
+PHASE 3: GPU-B BENEFITS FROM REDIS — Cold node, warm Redis
+================================================================================
+
+--- Phase 3c: GPU-B cold node, warm Redis (60 prompts, rate 2.0) ---
+
+Successful requests:                     60
+Failed requests:                         0
+Benchmark duration (s):                  98.94
+Total input tokens:                      130,560
+Total generated tokens:                  30,093
+Request throughput (req/s):              0.61
+Output token throughput (tok/s):         304.15
+Peak output token throughput (tok/s):    600.00
+Peak concurrent requests:                60.00
+Total token throughput (tok/s):          1,623.71
+
+TTFT (ms):  Mean=619.97  Median=356.34   P99=3172.08
+TPOT (ms):  Mean=115.74  Median=105.92   P99=145.24
+ITL (ms):   Mean=115.45  Median=94.40    P99=298.42
+
+Server logs:
+  Prefix cache hit rate: 84.4%
+  External prefix cache hit rate: 51.3%
+  GPU KV cache usage peak: 99.7%
+  Preemption: Running=47 Waiting=13 → Running=33 Waiting=16
+
+Redis info:
+  used_memory: 3.79 GB / 4.00 GB maxmemory
+  keys: 193 (down from 198 — evictions occurred)
+  evicted_keys: 31
+  keyspace_hits: 318, keyspace_misses: 34
+
+ANALYSIS:
+  Cross-node prefix sharing IS WORKING — External prefix cache hit rate: 51.3%.
+  GPU-B successfully fetched prefix KV from Redis (logs show "LMCache hit tokens:
+  2048" and "2304" from Redis).
+
+  HOWEVER: TTFT is WORSE than baseline, not better. Why?
+
+  1. SLOW REDIS RETRIEVAL: The Python Redis adapter achieves only ~0.25-0.3 GB/s:
+       "Retrieved 256 tokens ... cost 130ms, throughput: 0.27 GB/s"
+     Each 256-token chunk takes ~130ms to fetch from Redis. A full 2048-token
+     prefix = 8 chunks = ~1040ms to fetch. The GPU can RECOMPUTE the same prefix
+     in ~50-100ms. Redis is 10x slower than recomputation!
+
+  2. REDIS EVICTIONS: maxmemory=4GB was too small. 31 keys evicted (allkeys-lru),
+     meaning some prefix chunks were lost. This forced partial recomputation.
+
+  3. PREEMPTION + REDIS FETCH: Under memory pressure (99.7% GPU KV), preempted
+     requests must re-fetch from Redis at 130ms/chunk, compounding latency.
+
+  KEY INSIGHT: The standard Python Redis adapter (redis-py) is too slow for
+  KV cache retrieval. Each 36 MB chunk goes through Python serialization over
+  a single TCP connection. The native RESP adapter (C++ implementation) achieves
+  6+ GB/s — 20x faster — but requires compilation from source.
+
+  For 2048-token prefixes on a fast GPU, the compute cost is LOW enough that
+  Redis fetch latency exceeds recomputation time. Redis becomes beneficial when:
+    - Prefixes are much longer (8K-32K tokens) so compute cost >> fetch cost
+    - The native RESP adapter is used (6 GB/s vs 0.3 GB/s)
+    - Redis 8.2 with IO threads for higher throughput
+
+--- Phase 3d: GPU-B fully warm with L1 + Redis (60 prompts, rate 2.0) ---
+
+Successful requests:                     60
+Failed requests:                         0
+Benchmark duration (s):                  98.75
+Total input tokens:                      130,560
+Total generated tokens:                  30,057
+Request throughput (req/s):              0.61
+Output token throughput (tok/s):         304.36
+Peak output token throughput (tok/s):    600.00
+Peak concurrent requests:                60.00
+Total token throughput (tok/s):          1,626.43
+
+TTFT (ms):  Mean=300.87  Median=300.92   P99=476.16
+TPOT (ms):  Mean=113.07  Median=104.95   P99=145.94
+ITL (ms):   Mean=112.67  Median=95.00    P99=298.33
+
+Server logs:
+  Prefix cache hit rate: 89.5%
+  External prefix cache hit rate: 38.1% (cumulative — mostly L1 hits now)
+  GPU KV cache usage peak: 99.6%
+  Preemption: Running=36 Waiting=19 → Running=42 Waiting=1
+
+ANALYSIS:
+  BEST TTFT OF ALL PHASES. With L1 warm from Phase 3c, GPU-B now serves
+  prefixes from L1 at ~10 GB/s — no Redis fetch, no GPU recomputation.
+
+  vs Phase 1e (GPU-B warm, NO Redis/LMCache):
+    TTFT Mean: 301ms vs 375ms — 20% BETTER
+    TTFT P99:  476ms vs 980ms — 51% BETTER
+
+  Why better than baseline? In Phase 1e, preempted prefixes must be fully
+  recomputed on GPU. In Phase 3d, preempted prefixes are restored from L1
+  (CPU RAM) at ~10 GB/s — orders of magnitude faster than GPU recomputation.
+  L1 acts as a fast spill buffer that survives GPU KV eviction.
+
+  The Redis role: Redis seeded GPU-B's L1 in Phase 3c. Once L1 is warm,
+  Redis overhead disappears entirely. Redis is the cross-node distribution
+  mechanism; L1 is the performance layer.
+
+Redis info (after Phase 3d):
+  used_memory: 3.95 GB / 4.00 GB maxmemory
+  keys: 197
+  evicted_keys: 41 (up from 31 after Phase 3c — GPU-B wrote suffix chunks)
+  keyspace_hits: 323, keyspace_misses: 41
+
+
+================================================================================
+COMPARISON TABLE
+================================================================================
+
+Phase    Node    Cache State           TTFT Mean   TTFT P99    GPU KV Peak  Preempted
+─────────────────────────────────────────────────────────────────────────────────────
+1b cold  GPU-A   No Redis, cold APC    411.01ms    881.54ms    86.5%        No
+1c warm  GPU-A   No Redis, warm APC    360.81ms    1001.34ms   99.6%        18 waiting
+1d cold  GPU-B   No Redis, cold APC    412.11ms    848.43ms    81.7%        No
+1e warm  GPU-B   No Redis, warm APC    374.53ms    979.59ms    99.9%        18 waiting
+2c warm  GPU-A   Redis warming         446.04ms    982.07ms    83.1%        No
+2e meas  GPU-A   L1 + Redis warm       387.74ms    1234.59ms   99.8%        15 waiting
+3c KEY   GPU-B   Cold node, warm Redis 619.97ms    3172.08ms   99.7%        16 waiting
+3d KEY   GPU-B   L1 + Redis warm       300.87ms    476.16ms    99.6%        19 waiting
+
+KEY COMPARISONS:
+
+  1. Cross-node sharing (cold GPU-B with Redis vs without):
+     Phase 1d (GPU-B cold, no Redis):    412ms mean / 848ms P99
+     Phase 3c (GPU-B cold, warm Redis):  620ms mean / 3172ms P99
+     Delta: +50% WORSE (redis-py adapter too slow — 0.3 GB/s fetch < GPU recompute)
+
+  2. Steady-state L1+Redis vs baseline APC:
+     Phase 1e (GPU-B warm APC only):     375ms mean / 980ms P99
+     Phase 3d (GPU-B warm L1+Redis):     301ms mean / 476ms P99
+     Delta: 20% BETTER mean, 51% BETTER P99
+
+  3. Write-through overhead (GPU-A):
+     Phase 1c (GPU-A warm APC only):     361ms mean / 1001ms P99
+     Phase 2e (GPU-A warm L1+Redis):     388ms mean / 1235ms P99
+     Delta: 7% overhead from async Redis write-through
+
+CONCLUSIONS:
+
+  1. CROSS-NODE KV SHARING WORKS: GPU-B successfully fetched prefix KV from
+     Redis that was written by GPU-A. External prefix cache hit rate: 51.3%.
+
+  2. L1 (CPU RAM) IS THE REAL WIN: Once L1 is populated (whether from local
+     compute or Redis fetch), it provides 10 GB/s prefix restoration that
+     survives GPU KV eviction. Phase 3d (L1 warm) is the best TTFT of all
+     phases: 301ms mean, 476ms P99 — 20%/51% better than no-LMCache baseline.
+
+  3. REDIS FETCH IS CURRENTLY TOO SLOW: The Python redis-py adapter achieves
+     only ~0.3 GB/s. For 2048-token prefixes, fetching from Redis (~1s) is
+     10x slower than GPU recomputation (~100ms). This makes the cold-start
+     Phase 3c slower than the no-Redis baseline.
+
+  4. REDIS VALUE PROPOSITION: Redis serves as a distribution layer, not a
+     performance layer. The workflow is:
+       GPU-A computes → writes to L1+Redis → GPU-B fetches from Redis → populates L1
+     After initial fetch, GPU-B serves from L1 at full speed. Redis amortizes
+     its slow fetch over the lifetime of the L1 cache.
+
+  5. OPTIMIZATION PATH for Redis fetch speed:
+     - Native RESP adapter (C++ impl): ~6 GB/s — 20x faster than redis-py
+     - Redis 8.2+ with IO threads for higher throughput
+     - Increase maxmemory to avoid evictions (current 4GB caused 41 evictions)
+     - Longer prefixes (8K-32K tokens) where compute cost >> fetch cost
+
+
+================================================================================
+REDIS PERFORMANCE DEEP DIVE — Root Cause Analysis
+================================================================================
+
+Investigation revealed FOUR compounding bottlenecks:
+
+  1. WRONG ADAPTER: Config used "redis://" URL which routes to the standard
+     redis-py (Python asyncio TCP) adapter. The v0.4.2 Docker image ALREADY
+     contains a native C++ RESP adapter at:
+       /v1/storage_backend/native_clients/resp_client.py
+       /lmcache_redis.cpython-312-x86_64-linux-gnu.so
+     Activated by changing URL scheme to "resp://". The RESPConnector uses
+     8 C++ worker threads with GIL release and zero-copy buffer passing.
+
+  2. CHUNK SIZE TOO LARGE: chunk_size=256 tokens = ~35 MB per Redis key
+     (Qwen3-8B: 128 KB/token). LMCache RESP benchmarks show:
+       4 MB chunks: 5.9 GB/s GET (optimal)
+       8 MB chunks: 1.4 GB/s GET (TCP window limits)
+       35 MB chunks: severely degraded (our case)
+     Fix: chunk_size=32 tokens = ~4 MB per key (the documented sweet spot).
+
+  3. REDIS SERVER SINGLE-THREADED: Redis 7.4 running with io_threads_active=0.
+     All GET/SET serialized on one CPU core. Redis 8.2 with --io-threads 4
+     enables parallel I/O (future optimization).
+
+  4. REDIS MAXMEMORY TOO SMALL: 4 GB caused 41 evictions under allkeys-lru.
+     Fix: increase to 6 GB (t3.large has 8 GB RAM).
+
+CHANGES APPLIED:
+  - remote_url: "redis://..." → "resp://..." (native C++ adapter)
+  - chunk_size: 256 → 32 (35 MB → 4 MB per key)
+  - maxmemory: 4gb → 6gb (eliminate evictions)
+
+Expected: Redis fetch throughput ~5-6 GB/s (vs 0.27 GB/s before).
+A 2048-token prefix (256 MB KV) should fetch in ~43ms vs ~1040ms before.
+
+
+================================================================================
+PHASE 5: OPTIMIZED REDIS — RESP native adapter + chunk_size 32
+================================================================================
+
+--- Phase 5a: GPU-A warming Redis with RESP adapter (30 prompts, rate 2.0) ---
+
+Successful requests:                     30
+Failed requests:                         0
+Benchmark duration (s):                  59.02
+Total input tokens:                      65,280
+Total generated tokens:                  14,984
+Request throughput (req/s):              0.51
+Output token throughput (tok/s):         253.87
+Peak output token throughput (tok/s):    360.00
+Peak concurrent requests:                30.00
+Total token throughput (tok/s):          1,359.88
+
+TTFT (ms):  Mean=623.98  Median=394.01   P99=1316.57
+TPOT (ms):  Mean=89.98   Median=89.19    P99=96.58
+ITL (ms):   Mean=89.82   Median=89.17    P99=213.53
+
+Server logs:
+  Prefix cache hit rate: 75.0%
+  External prefix cache hit rate: 0.0%
+  GPU KV cache usage peak: 88.9%
+  Preemption: None
+  RESP adapter confirmed: "Creating RESP connector for URL: resp://172.31.91.88:6379"
+  Full chunk size: 4,718,592 bytes (4.5 MB) — correctly sized
+  Store throughput (L1+RESP): 6.1–9.1 GB/s
+  Redis after: 504 keys, 2.46 GB, 0 evictions
+
+ANALYSIS:
+  TTFT Mean=624ms is HIGHER than Phase 2c (446ms) and baseline (411ms).
+
+  ROOT CAUSE: chunk_size=32 creates 64 chunks per 2048-token prefix (vs 8 before).
+  The TTFT overhead comes from the LOOKUP phase, not the async writes:
+
+  1. LOOKUP OVERHEAD (before inference, blocks TTFT):
+     For each request, LMCache checks all 64 chunk hashes against L1 and Redis.
+     On cold start, every check is a miss → 64 Redis EXISTS round trips per prefix.
+     At ~0.2ms per round trip: 64 × 0.2ms = ~13ms per prefix lookup.
+     With 6 cold prefixes: ~78ms total lookup overhead (vs ~10ms with chunk_size=256).
+     Redis stats confirm: keyspace_misses=549 — all the lookup probes returning "not found."
+
+  2. SHARED I/O POOL CONTENTION:
+     The RESP connector uses 8 C++ worker threads shared between writes and lookups.
+     Async writes from request N still use the I/O pool. EXISTS checks for request N+1
+     can queue behind in-flight writes, making "async" writes indirectly compete with
+     the lookup path.
+
+  3. PER-CHUNK BOOKKEEPING:
+     64 chunks per prefix = 64 hash computations, 64 L1 cache insertions, 64 RESP puts.
+     Total L1 offload: 45ms for 2048 tokens batched (vs ~27ms for 8×256 sequential).
+
+  KEY INSIGHT: chunk_size is a write-path vs read-path trade-off.
+    - Smaller chunks (32): slower WRITE (more lookups, more bookkeeping) but faster READ
+      (each GET is 4.5 MB instead of 35 MB, within TCP optimal range)
+    - Larger chunks (256): faster WRITE (fewer lookups) but slower READ
+      (35 MB GETs cause TCP window degradation, only 0.3 GB/s)
+  Phase 5c (GPU-B read) will determine if the trade-off is worthwhile.
+
+--- Phase 5b: GPU-A warm with RESP + L1 (60 prompts, rate 2.0) ---
+  [PENDING]
+
+--- Phase 5c: GPU-B cold node, RESP + warm Redis (60 prompts, rate 2.0) ---
+
+Successful requests:                     60
+Failed requests:                         0
+Benchmark duration (s):                  99.58
+Total input tokens:                      130,560
+Total generated tokens:                  30,234
+Request throughput (req/s):              0.60
+Output token throughput (tok/s):         303.61
+Peak output token throughput (tok/s):    600.00
+Peak concurrent requests:                60.00
+Total token throughput (tok/s):          1,614.68
+
+TTFT (ms):  Mean=595.97  Median=351.97   P99=2838.63
+TPOT (ms):  Mean=113.56  Median=104.16   P99=141.63
+ITL (ms):   Mean=113.32  Median=94.56    P99=295.30
+
+Server logs:
+  Prefix cache hit rate: 84.4%
+  External prefix cache hit rate: 13.1%
+  GPU KV cache usage peak: 99.5%
+  Preemption: Running=33 Waiting=24
+  LMCache hit tokens: 2176 per request (68 × 32-token chunks)
+  Retrieval throughput (L1/RESP): 9.1–11.3 GB/s
+  Redis after: 1175 keys, 5.74 GB, 0 evictions
+  Redis keyspace_hits: 298, keyspace_misses: 1221
+
+ANALYSIS:
+  vs Phase 3c (old redis-py + chunk_size=256):
+    TTFT Mean: 620ms → 596ms (4% better)
+    TTFT P99:  3172ms → 2839ms (11% better)
+    Evictions: 31 → 0 (6 GB maxmemory eliminated evictions)
+
+  RETRIEVAL THROUGHPUT DRAMATICALLY IMPROVED:
+    Old (redis-py, 35 MB chunks): 0.27 GB/s per chunk, 130ms per 256 tokens
+    New (RESP native, 4.5 MB chunks): 9-11 GB/s, 1.7ms per 128 tokens
+
+  BUT OVERALL TTFT IMPROVEMENT IS MODEST because:
+    1. BOTTLENECK SHIFTED: Redis fetch is no longer the bottleneck.
+       At 10 GB/s, a 2048-token prefix (281 MB) fetches in ~28ms.
+       The old 130ms/chunk × 8 = 1040ms bottleneck is gone.
+    2. NEW BOTTLENECK — LOOKUP OVERHEAD: 64 chunks per prefix means
+       64 EXISTS checks against Redis on cold start (vs 8 before).
+       keyspace_misses=1221 confirms massive lookup traffic.
+    3. LOW EXTERNAL HIT RATE (13.1%): After first encounter of each
+       prefix, L1 and APC serve everything. Only ~6 first-encounter
+       requests (out of 60) actually fetch from Redis.
+    4. GPU KV PRESSURE: 99.5% with 24 requests waiting — preemption
+       dominates P99 TTFT regardless of cache backend speed.
+
+  KEY TAKEAWAY: The RESP adapter solved the fetch throughput problem
+  (0.27 GB/s → 10+ GB/s). But for 2048-token prefixes, the compute
+  cost is already low enough (~100ms) that the lookup overhead for
+  64 chunks (~13ms per miss × multiple checks) partially offsets the
+  fetch speed gain. The net improvement is modest for short prefixes
+  but would be dramatic for longer prefixes (8K-32K tokens) where
+  compute cost >> lookup overhead.
+
+--- Phase 5d: GPU-B fully warm with RESP + L1 (60 prompts, rate 2.0) ---
+  [PENDING]
+
+
+================================================================================
+PHASE 6: LONG PREFIX TEST — 8K tokens, RESP adapter, chunk_size 32
+================================================================================
+
+Rationale: With 2048-token prefixes, GPU recompute (~100ms) is cheap enough that
+Redis fetch overhead can't beat it. Increasing to 8192-token prefixes raises
+compute cost to ~800-3000ms, where Redis should clearly win — IF the network
+can sustain the data transfer.
+
+Config changes from Phase 5:
+  - max-model-len: 4096 → 16384
+  - prefix_len: 2048 → 8192
+  - num_prefixes: 6 → 3 (3 × 8K prefix = 3.4 GB in Redis, fits in 6 GB)
+  - output_len: 512 → 256 (reduce KV pressure with longer prefixes)
+  - num_prompts: 30/60 → 15 (KV budget: ~47K tokens, ~5 concurrent 8K requests)
+  - request_rate: 2.0 → 0.5 (prevent KV cache saturation)
+
+Per-prefix data size: 8192 tokens × 144 KB/token = 1.14 GB
+
+--- Phase 6a: GPU-A warming Redis (15 prompts, rate 0.5, 8K prefix) ---
+
+Successful requests:                     15
+Failed requests:                         0
+Benchmark duration (s):                  51.20
+Total input tokens:                      124,800
+Total generated tokens:                  3,840
+Request throughput (req/s):              0.29
+Output token throughput (tok/s):         75.00
+Peak output token throughput (tok/s):    168.00
+Peak concurrent requests:                15.00
+Total token throughput (tok/s):          2,512.63
+
+TTFT (ms):  Mean=1468.33  Median=426.33   P99=5418.73
+TPOT (ms):  Mean=93.02    Median=93.71    P99=108.37
+ITL (ms):   Mean=92.66    Median=87.78    P99=271.56
+
+Server logs:
+  Prefix cache hit rate: 78.7%
+  External prefix cache hit rate: 0.0%
+  GPU KV cache usage peak: 90.9%
+  Preemption: None
+  RESP write throughput: 6.2–9.1 GB/s (consistent with Phase 5a)
+  First 3 requests: full compute (0 LMCache hits) — cold unique prefixes
+  Remaining 12 requests: LMCache hit tokens=8192 (full L1/APC hits)
+  Redis populated: ~3.4 GB across 3 prefixes
+
+ANALYSIS:
+  Cold compute for 8K tokens takes ~3000ms (visible in P99 TTFT=5419ms, driven by
+  the first 3 cold requests overlapping with subsequent arrivals). Median TTFT=426ms
+  reflects the 12 warm requests hitting L1/APC. Write throughput to Redis remains
+  excellent at 6-9 GB/s — the RESP adapter handles large volumes well on the write
+  path. GPU-A now has all 3 prefixes in both L1 and Redis.
+
+
+--- Phase 6c: GPU-B cold node, 8K prefix, RESP + warm Redis (15 prompts, rate 0.5) ---
+
+Successful requests:                     15
+Failed requests:                         0
+Benchmark duration (s):                  51.22
+Total input tokens:                      124,800
+Total generated tokens:                  3,840
+Request throughput (req/s):              0.29
+Output token throughput (tok/s):         74.97
+Peak output token throughput (tok/s):    168.00
+Peak concurrent requests:                15.00
+Total token throughput (tok/s):          2,511.64
+
+TTFT (ms):  Mean=1351.37  Median=413.82   P99=5475.36
+TPOT (ms):  Mean=92.69    Median=93.94    P99=102.38
+ITL (ms):   Mean=92.33    Median=87.91    P99=167.26
+
+Server logs:
+  Prefix cache hit rate: 78.7%
+  External prefix cache hit rate: 99.5%
+  GPU KV cache usage peak: 89.0%
+  Preemption: None (lower concurrency at 0.5 RPS)
+  LMCache: ALL requests found 8320 tokens in Redis (99.5% external hit rate)
+
+  First 3 requests (cold, one per unique prefix):
+    Request 1: need to load 8320 tokens → Retrieved 1.14 GB in 2644ms (0.43 GB/s)
+    Request 2: need to load 8320 tokens → Retrieved 1.14 GB in 2433ms (0.47 GB/s)
+    Request 3: need to load 8320 tokens → Retrieved 1.14 GB in 2356ms (0.49 GB/s)
+
+  Subsequent requests (L1/APC warm):
+    need to load 128 tokens (suffix only) → 45-60ms each
+
+ANALYSIS:
+  CROSS-NODE SHARING CONFIRMED AT 8K SCALE:
+    External prefix cache hit rate: 99.5% — Redis served virtually every token.
+    GPU-B fetched all 3 prefixes (each 1.14 GB) from Redis without any local compute.
+
+  BUT REDIS FETCH IS BARELY FASTER THAN GPU RECOMPUTE:
+    GPU-A cold compute for 8K prefix: ~3000ms (from Phase 6a P99)
+    GPU-B Redis fetch for 8K prefix:  ~2500ms (average of first 3 requests)
+    Speedup: only ~1.2x (vs expected 7-8x)
+
+  The batching infrastructure IS working — source code analysis confirmed
+  all 260 chunks (8320 tokens / 32 per chunk) are submitted as a SINGLE
+  pipelined batch via C++ submit_batch_get(). The 0.43-0.49 GB/s throughput
+  is the actual sustained rate of the pipelined transfer, NOT sequential
+  round-trips.
+
+
+================================================================================
+NETWORK BANDWIDTH DEEP DIVE — The True Bottleneck
+================================================================================
+
+Investigation traced the 0.43 GB/s bottleneck to NETWORK BANDWIDTH, not Redis
+software or LMCache client code.
+
+SOURCE CODE VERIFICATION (LMCache v0.4.2):
+  The retrieval chain was traced through all layers:
+
+  1. LMCacheEngine._process_tokens_internal()
+     → StorageManager.batched_get(keys, location)
+     → RemoteBackend.batched_get_blocking(keys)
+     → RESPConnector.batched_get(keys)          # ALL keys in ONE call
+     → RESPClient.batch_get(key_strs, recv_bufs) # Python → C++ bridge
+     → LMCacheRedisClient.submit_batch_get()     # C++ pipelined Redis MGET
+     → LMCacheRedisClient.drain_completions()    # Wait for all responses
+
+  At every layer, ALL chunk keys are passed as a single batch. There are
+  NO sequential round-trips. The C++ LMCacheRedisClient uses pipelining
+  with an 8-thread pool (configurable via resp_num_threads).
+
+  The 0.43 GB/s = 3.44 Gbps is the actual sustained throughput of the
+  pipelined batch transfer across the network.
+
+INFRASTRUCTURE ANALYSIS:
+
+  Redis node:  t3.large
+    - Network: "up to 5 Gbps" (BURSTABLE)
+    - Baseline bandwidth: ~0.512 Gbps (64 MB/s)
+    - Burst bandwidth: up to 5 Gbps (625 MB/s)
+    - Burst credits: finite, deplete under sustained load
+
+  GPU nodes:   g6.xlarge (NVIDIA L4)
+    - Network: "up to 10 Gbps" (BURSTABLE)
+    - Baseline bandwidth: ~1.25 Gbps (156 MB/s)
+    - Burst bandwidth: up to 10 Gbps (1.25 GB/s)
+
+  Effective link = min(Redis outbound, GPU inbound):
+    Burst:    min(5, 10) = 5 Gbps = 0.625 GB/s → 1.14 GB in 1.82s
+    Baseline: min(0.512, 1.25) = 0.512 Gbps = 0.064 GB/s → 1.14 GB in 17.8s
+
+  Observed: 3.44 Gbps — within burst range, above baseline. The t3.large
+  Redis node is the bottleneck (5 Gbps burst cap < 10 Gbps GPU burst cap).
+  Under sustained production load with burst credits exhausted, the transfer
+  degrades to baseline 0.512 Gbps — making Redis fetch 6x SLOWER than GPU
+  recompute.
+
+NETWORK REQUIREMENTS FOR KV CACHE SHARING:
+
+  Per-prefix data for Qwen3-8B (bfloat16):
+    2K tokens:  2048 × 144 KB = 0.28 GB
+    8K tokens:  8192 × 144 KB = 1.14 GB
+    32K tokens: 32768 × 144 KB = 4.5 GB
+
+  For Redis fetch to beat GPU recompute, the network must transfer the KV
+  data faster than the GPU can recompute the prefix. GPU recompute cost
+  scales roughly linearly with prefix length at ~2500 tokens/s prompt
+  throughput on L4 (from Phase 6a logs).
+
+  Breakeven: transfer_time < compute_time
+    compute_time = prefix_tokens / 2500 tokens/s
+    transfer_time = prefix_tokens × 144 KB / network_bandwidth
+
+  Solving for minimum bandwidth:
+    network_bandwidth > 144 KB × 2500 = 360 MB/s = 2.88 Gbps
+
+  MINIMUM SUSTAINED BANDWIDTH: ~3 Gbps (both endpoints) for Redis to
+  break even with GPU recompute on L4. For a meaningful speedup (3x+),
+  ~10 Gbps sustained is needed.
+
+  Instance sizing guide for Redis KV cache sharing:
+
+  GPU Instance    | Sustained BW | 1.14 GB fetch | vs 3s recompute | Verdict
+  ────────────────|──────────────|───────────────|────────────────-|─────────
+  g6.xlarge       | ~1.25 Gbps   | 7.3s          | 2.4x SLOWER     | NO
+  g6.2xlarge      | ~2.5 Gbps    | 3.6s          | 1.2x SLOWER     | MARGINAL
+  g6.4xlarge      | ~5 Gbps      | 1.8s          | 1.7x FASTER     | OK
+  g6.8xlarge      | 25 Gbps      | 0.36s         | 8.3x FASTER     | GOOD
+  g6.12xlarge     | 50 Gbps      | 0.18s         | 16.7x FASTER    | GREAT
+  p4d.24xlarge    | 400 Gbps EFA | 0.02s         | 130x FASTER     | IDEAL
+
+  Redis Instance  | Sustained BW | Notes
+  ────────────────|──────────────|──────────────────────────────────────────
+  t3.large (curr) | ~0.512 Gbps  | Outbound bottleneck; baseline too low
+  r6i.xlarge      | ~1.25 Gbps   | Minimum for testing
+  r6i.4xlarge     | 12.5 Gbps    | Good for production
+  c6in.2xlarge    | 50 Gbps      | Network-optimized; best cost/BW ratio
+
+  BOTH endpoints must have sufficient sustained bandwidth. The effective
+  throughput is limited by the slower end of the link.
+
+KEY CONCLUSIONS:
+
+  1. LMCache client code is NOT the bottleneck. Batching, pipelining, and
+     the native C++ RESP adapter are all working correctly at every layer.
+
+  2. The bottleneck is AWS network bandwidth on burstable instances.
+     t3.large Redis (0.512 Gbps baseline) and g6.xlarge GPU (1.25 Gbps
+     baseline) cannot sustain the data rates needed for large KV transfers.
+
+  3. Redis-based KV cache sharing is a NETWORK-BANDWIDTH-DOMINATED operation.
+     The value proposition requires:
+       - Sustained bandwidth ≥ 3 Gbps (breakeven) or ≥ 10 Gbps (3x speedup)
+       - Both Redis and GPU nodes sized for sustained throughput
+       - Production GPU instances (g6.4xlarge+, p4d/p5) naturally meet this
+
+  4. For the current test infrastructure (g6.xlarge + t3.large), Redis
+     cross-node sharing works correctly but cannot demonstrate a speed
+     advantage over GPU recompute due to network constraints. The L1 (CPU
+     RAM) benefit remains strong regardless — Phase 3d showed 20% mean /
+     51% P99 TTFT improvement from L1 alone.
+
+  5. In production deployments with p4d.24xlarge (400 Gbps EFA) + dedicated
+     Redis on r6i.4xlarge (12.5 Gbps), the same 1.14 GB fetch would take
+     ~90ms — making Redis 33x faster than GPU recompute for 8K prefixes.

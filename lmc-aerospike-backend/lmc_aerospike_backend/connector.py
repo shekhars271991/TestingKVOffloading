@@ -257,8 +257,8 @@ class AerospikeConnector(RemoteConnector):
 
     # -- batched get --
 
-    def _read_shard(self, as_keys: list) -> List[Optional[MemoryObj]]:
-        """Fetch one shard of keys via batch_read on its own connection."""
+    def _read_chunk(self, as_keys: list) -> List[Optional[MemoryObj]]:
+        """Fetch one chunk of keys (up to _MAX_BATCH_SIZE) via batch_read."""
         objs: List[Optional[MemoryObj]] = []
         batch_result = self._client.batch_read(as_keys)
 
@@ -301,39 +301,33 @@ class AerospikeConnector(RemoteConnector):
         self, keys: List[CacheEngineKey],
     ) -> List[Optional[MemoryObj]]:
         """Bulk fetch using parallel Aerospike batch_reads across multiple
-        threads to saturate network bandwidth (iperf3 showed ~5 Gbps per
-        single TCP stream vs 18+ Gbps with 4 streams)."""
+        threads to saturate network bandwidth. Each batch_read is capped at
+        _MAX_BATCH_SIZE records. Up to _READ_PARALLELISM batch_reads run
+        concurrently via a thread pool."""
         import time as _time
 
         as_keys = [self._as_key(k) for k in keys]
+        chunks = list(self._chunk_list(as_keys, _MAX_BATCH_SIZE))
 
-        if len(as_keys) <= _MAX_BATCH_SIZE // _READ_PARALLELISM:
-            return self._read_shard(as_keys)
-
-        n = _READ_PARALLELISM
-        shard_size = (len(as_keys) + n - 1) // n
-        shards = [
-            as_keys[i : i + shard_size]
-            for i in range(0, len(as_keys), shard_size)
-        ]
+        if len(chunks) <= 1:
+            return self._read_chunk(as_keys) if as_keys else []
 
         t0 = _time.perf_counter()
         futures = [
-            self._read_pool.submit(self._read_shard, shard)
-            for shard in shards
+            self._read_pool.submit(self._read_chunk, chunk)
+            for chunk in chunks
         ]
-        shard_results = [f.result() for f in futures]
+        all_objs: List[Optional[MemoryObj]] = []
+        for future in futures:
+            all_objs.extend(future.result())
         elapsed = (_time.perf_counter() - t0) * 1000
 
-        all_objs: List[Optional[MemoryObj]] = []
-        for shard_objs in shard_results:
-            all_objs.extend(shard_objs)
-
-        total_bytes = sum(1.125 for o in all_objs if o is not None)
+        ok_count = sum(1 for o in all_objs if o is not None)
         logger.info(
-            "Aerospike parallel batch_read: %d keys, %d shards, "
-            "%.1f ms, ~%.2f GB",
-            len(as_keys), len(shards), elapsed, total_bytes,
+            "Aerospike parallel batch_read: %d keys, %d chunks, "
+            "%.1f ms, %d/%d OK",
+            len(as_keys), len(chunks), elapsed,
+            ok_count, len(as_keys),
         )
 
         return all_objs

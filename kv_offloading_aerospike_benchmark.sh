@@ -126,7 +126,7 @@ export NUM_PROMPTS_WARM=200
 export REQUEST_RATE=2.0
 
 # *** FILL THESE IN WITH YOUR ACTUAL PRIVATE IPs (or set in .env) ***
-export AEROSPIKE_HOST="${AEROSPIKE_HOST:?Set AEROSPIKE_HOST in .env}"
+export AEROSPIKE_HOST="172.31.45.35"
 
 # Per-prefix KV size: 8192 tokens × 144 KB/token = 1.14 GB
 # (Ministral-8B: 36 layers × 8 KV heads × 128 dim × 2 bytes × 2 [K+V])

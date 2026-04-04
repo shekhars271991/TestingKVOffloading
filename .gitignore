@@ -33,3 +33,4 @@ Thumbs.db
 
 # SSH keys
 *.pem
+*results.txt

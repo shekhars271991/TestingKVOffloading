@@ -29,7 +29,7 @@ logger = init_logger(__name__)
 
 _METADATA_BIN = "metadata"
 _KV_DATA_BIN = "kv_data"
-_MAX_BATCH_SIZE = 4096
+_MAX_BATCH_SIZE = 64
 
 
 class AerospikeConnector(RemoteConnector):
@@ -141,6 +141,8 @@ class AerospikeConnector(RemoteConnector):
         return await asyncio.to_thread(self._get_sync, key)
 
     def _put_sync(self, key: CacheEngineKey, memory_obj: MemoryObj) -> None:
+        import time as _time
+
         kv_buf = memory_obj.byte_array
         if isinstance(kv_buf, memoryview):
             kv_bytes = bytes(kv_buf)
@@ -155,9 +157,22 @@ class AerospikeConnector(RemoteConnector):
         )
         metadata_bytes = bytes(metadata.serialize())
 
-        self._client.put(
-            self._as_key(key),
-            {_METADATA_BIN: metadata_bytes, _KV_DATA_BIN: kv_bytes},
+        t0 = _time.perf_counter()
+        try:
+            self._client.put(
+                self._as_key(key),
+                {_METADATA_BIN: metadata_bytes, _KV_DATA_BIN: kv_bytes},
+            )
+        except Exception:
+            logger.exception(
+                "Aerospike put EXCEPTION key=%s size=%d",
+                key.to_string()[:60], len(kv_bytes),
+            )
+            raise
+        elapsed = (_time.perf_counter() - t0) * 1000
+        logger.info(
+            "Aerospike put OK: key=%s size=%.2f MB, %.1f ms",
+            key.to_string()[:60], len(kv_bytes) / (1024 * 1024), elapsed,
         )
 
     async def put(self, key: CacheEngineKey, memory_obj: MemoryObj) -> None:
@@ -312,9 +327,14 @@ class AerospikeConnector(RemoteConnector):
         memory_objs: List[MemoryObj],
     ) -> None:
         """Bulk store using Aerospike batch_write -- single network round trip."""
-        pairs = list(zip(keys, memory_objs))
+        import time as _time
 
-        for chunk in self._chunk_list(pairs, _MAX_BATCH_SIZE):
+        pairs = list(zip(keys, memory_objs))
+        total_bytes = 0
+
+        for chunk_idx, chunk in enumerate(
+            self._chunk_list(pairs, _MAX_BATCH_SIZE)
+        ):
             write_records = []
             for key, memory_obj in chunk:
                 kv_buf = memory_obj.byte_array
@@ -322,6 +342,8 @@ class AerospikeConnector(RemoteConnector):
                     kv_bytes = bytes(kv_buf)
                 else:
                     kv_bytes = bytes(kv_buf)
+
+                total_bytes += len(kv_bytes)
 
                 metadata = RemoteMetadata(
                     length=len(kv_bytes),
@@ -342,7 +364,37 @@ class AerospikeConnector(RemoteConnector):
                 )
 
             batch = batch_helpers.BatchRecords(write_records)
-            self._client.batch_write(batch)
+            t0 = _time.perf_counter()
+            try:
+                self._client.batch_write(batch)
+            except Exception:
+                logger.exception(
+                    "Aerospike batch_write EXCEPTION chunk=%d records=%d",
+                    chunk_idx, len(write_records),
+                )
+                raise
+            elapsed = (_time.perf_counter() - t0) * 1000
+
+            failed = sum(
+                1 for r in batch.batch_records if r.result != 0
+            )
+            if failed:
+                codes = {}
+                for r in batch.batch_records:
+                    if r.result != 0:
+                        codes[r.result] = codes.get(r.result, 0) + 1
+                logger.warning(
+                    "Aerospike batch_write: %d/%d records FAILED "
+                    "(%.1f ms). Error codes: %s",
+                    failed, len(write_records), elapsed, codes,
+                )
+            else:
+                logger.info(
+                    "Aerospike batch_write OK: %d records, "
+                    "%.1f ms, %.1f MB",
+                    len(write_records), elapsed,
+                    total_bytes / (1024 * 1024),
+                )
 
     def support_batched_put(self) -> bool:
         return True

@@ -78,13 +78,71 @@ Prompts: 200 | Rate: 2.0 req/s
 
 
 ──────────────────────────────────────────────────────────────────────
-PHASE 2: GPU-A WARMS AEROSPIKE — stores all 20 prefixes
+PHASE 2c: GPU-A WARMS AEROSPIKE — stores all 20 prefixes
 ──────────────────────────────────────────────────────────────────────
 
-Run on: GPU Node A
+Run on: GPU Node A (172.31.67.73)
 Prompts: 100 | Rate: 2.0 req/s
+Docker image: vllm-aerospike (custom with lmc-aerospike-backend plugin)
+Flags: --disable-log-stats (workaround for vLLM Prometheus counter bug)
 
-(PENDING — results to be recorded after run)
+============ Serving Benchmark Result ============
+Successful requests:                     100
+Failed requests:                         0
+Request rate configured (RPS):           2.00
+Benchmark duration (s):                  518.19
+Total input tokens:                      832000
+Total generated tokens:                  11849
+Request throughput (req/s):              0.19
+Output token throughput (tok/s):         22.87
+Peak output token throughput (tok/s):    68.00
+Peak concurrent requests:                91.00
+Total token throughput (tok/s):          1628.44
+---------------Time to First Token----------------
+Mean TTFT (ms):                          210186.52
+Median TTFT (ms):                        198449.22
+P99 TTFT (ms):                           450076.94
+-----Time per Output Token (excl. 1st token)------
+Mean TPOT (ms):                          190.50
+Median TPOT (ms):                        141.67
+P99 TPOT (ms):                           854.83
+---------------Inter-token Latency----------------
+Mean ITL (ms):                           154.98
+Median ITL (ms):                         92.53
+P99 ITL (ms):                            915.14
+==================================================
+
+Analysis:
+  - --disable-log-stats fix: WORKING — 0 failed requests (no Prometheus crash)
+  - RemoteMetadata length fix: WORKING — no more "missing positional argument" errors
+  - Mean TTFT of 210 SECONDS — expected for warmup (computing all prefixes from scratch)
+  - Peak 91 concurrent requests — GPU saturated, all requests queue behind prefill
+  - Similar to Phase 1b baseline (185s) since this is also a cold-start compute phase
+  - Throughput: 4.9 GB/s offload (GPU→CPU), put_time ~1ms per batch (queue submission)
+
+Aerospike status after Phase 2c (checked at 06:19:43 UTC):
+  - Cluster: 1 node, healthy, 0 migrations
+  - Objects: 2,231 records (LOWER than expected 20,480)
+  - Storage used: 2.451 GB out of 30 GB (8.17%)
+  - Evictions: 0
+  - Expected: 20 prefixes × 1024 chunks/prefix = 20,480 records, ~22.8 GB
+
+  *** CONCERN: Only ~2 prefixes worth of data in Aerospike ***
+  Possible causes:
+  1. LMCache background offload queue saturated by 91 concurrent requests
+  2. Async store to Aerospike may still be draining (put_time ~1ms is likely
+     just queue submission time, not actual Aerospike round-trip)
+  3. With extreme GPU pressure, LMCache may throttle remote stores
+  Next step: re-check object count after waiting 3-5 minutes for queue drain
+
+LMCache log observations:
+  - Stores visible: "Stored 2040/2048/2040 tokens" per prefix chunk batch
+  - Offload throughput: ~4.9 GB/s (GPU→CPU), put_time: ~1ms (async queue)
+  - Retrieves: small (80-704 tokens) — L1 partial hits, not Aerospike loads
+  - L1 cache hit tokens: 576 typical — only ~3-4 chunks cached in L1 per request
+  - "need to load: 0" for most early log lines — first compute, nothing to load yet
+  - Later requests show Aerospike retrieves (480, 704, 560 tokens) confirming
+    some data IS being read back from Aerospike successfully
 
 
 ──────────────────────────────────────────────────────────────────────
@@ -114,6 +172,7 @@ COMPARISON SUMMARY (to be filled after all phases)
                         Mean TTFT    P99 TTFT     Cache Hit   Peak Queue
 Phase 1b (cold, no AS): 184964ms     397911ms     2.0%        89
 Phase 1c (warm, no AS): (pending)    (pending)    (pending)   (pending)
+Phase 2c (warmup, +AS): 210187ms     450077ms     N/A(warmup) 91
 Phase 3 (cold, +AS):    (pending)    (pending)    (pending)   (pending)
 Phase 4 (warm, +AS):    (pending)    (pending)    (pending)   (pending)
 

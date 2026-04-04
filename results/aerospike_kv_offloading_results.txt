@@ -1,0 +1,124 @@
+══════════════════════════════════════════════════════════════════════
+AEROSPIKE KV OFFLOADING BENCHMARK RESULTS
+══════════════════════════════════════════════════════════════════════
+
+Date: 2026-04-04
+Model: mistralai/Ministral-8B-Instruct-2410
+GPU: NVIDIA L4 24GB (g6.xlarge)
+Aerospike: CE 8.1.1.1 on i3en.xlarge (HMA: NVMe-backed)
+
+Workload:
+  Prefix length:    8192 tokens
+  Suffix length:    128 tokens
+  Output length:    256 tokens
+  Num prefixes:     20 (to overflow GPU KV cache)
+  Request rate:     2.0 req/s
+
+GPU KV cache budget: 4.77 GiB (~4-5 prefixes fit)
+Per-prefix KV size:  ~1.14 GB (8192 tok × 144 KB/tok)
+Total for 20 prefixes: ~22.8 GB
+L1 CPU cache: 5 GB (~4 prefixes)
+
+──────────────────────────────────────────────────────────────────────
+PHASE 1b: BASELINE COLD — 20 prefixes, GPU APC only, no Aerospike
+──────────────────────────────────────────────────────────────────────
+
+Run on: GPU Node B (172.31.67.73)
+Prompts: 100 | Rate: 2.0 req/s
+
+============ Serving Benchmark Result ============
+Successful requests:                     100
+Failed requests:                         0
+Request rate configured (RPS):           2.00
+Benchmark duration (s):                  462.52
+Total input tokens:                      832000
+Total generated tokens:                  11542
+Request throughput (req/s):              0.22
+Output token throughput (tok/s):         24.95
+Peak output token throughput (tok/s):    60.00
+Peak concurrent requests:                89.00
+Total token throughput (tok/s):          1823.79
+---------------Time to First Token----------------
+Mean TTFT (ms):                          184964.04
+Median TTFT (ms):                        177270.96
+P99 TTFT (ms):                           397911.17
+-----Time per Output Token (excl. 1st token)------
+Mean TPOT (ms):                          161.57
+Median TPOT (ms):                        135.74
+P99 TPOT (ms):                           648.88
+---------------Inter-token Latency----------------
+Mean ITL (ms):                           147.84
+Median ITL (ms):                         92.74
+P99 ITL (ms):                            729.58
+==================================================
+
+Analysis:
+  - Mean TTFT of 185 SECONDS — requests queue behind prefix recomputation
+  - Peak 89 concurrent requests — GPU completely bottlenecked
+  - Prefix cache hit rate dropped to 2.0% — 20 prefixes fighting over
+    4.77 GiB GPU cache that holds only ~4-5 of them
+  - GPU KV cache usage: 97-98% throughout (constant eviction)
+  - Each prefix recompute: ~8192 tok / 832 tok/s ≈ 10s GPU time
+  - At 2 req/s with 20 diverse prefixes, system falls hopelessly behind
+
+Server log observations:
+  - Cache hit rate: started 68% (residual from earlier test), dropped to 0.5%
+  - Waiting queue grew to 85 requests
+  - Prompt throughput: ~832-3226 tok/s (recomputing evicted prefixes)
+
+
+──────────────────────────────────────────────────────────────────────
+PHASE 1c: BASELINE WARM — 20 prefixes, GPU APC only, no Aerospike
+──────────────────────────────────────────────────────────────────────
+
+Run on: GPU Node B (172.31.67.73)
+Prompts: 200 | Rate: 2.0 req/s
+
+(PENDING — results to be recorded after run)
+
+
+──────────────────────────────────────────────────────────────────────
+PHASE 2: GPU-A WARMS AEROSPIKE — stores all 20 prefixes
+──────────────────────────────────────────────────────────────────────
+
+Run on: GPU Node A
+Prompts: 100 | Rate: 2.0 req/s
+
+(PENDING — results to be recorded after run)
+
+
+──────────────────────────────────────────────────────────────────────
+PHASE 3: GPU-B WITH AEROSPIKE (COLD START) — fetch from Aerospike
+──────────────────────────────────────────────────────────────────────
+
+Run on: GPU Node B (172.31.67.73) — fresh start, empty APC
+Prompts: 100 | Rate: 2.0 req/s
+
+(PENDING — results to be recorded after run)
+
+
+──────────────────────────────────────────────────────────────────────
+PHASE 4: GPU-B WITH AEROSPIKE (ONGOING) — L1 + Aerospike steady state
+──────────────────────────────────────────────────────────────────────
+
+Run on: GPU Node B (172.31.67.73)
+Prompts: 200 | Rate: 2.0 req/s
+
+(PENDING — results to be recorded after run)
+
+
+══════════════════════════════════════════════════════════════════════
+COMPARISON SUMMARY (to be filled after all phases)
+══════════════════════════════════════════════════════════════════════
+
+                        Mean TTFT    P99 TTFT     Cache Hit   Peak Queue
+Phase 1b (cold, no AS): 184964ms     397911ms     2.0%        89
+Phase 1c (warm, no AS): (pending)    (pending)    (pending)   (pending)
+Phase 3 (cold, +AS):    (pending)    (pending)    (pending)   (pending)
+Phase 4 (warm, +AS):    (pending)    (pending)    (pending)   (pending)
+
+Expected improvement with Aerospike:
+  - Mean TTFT: 185s → ~0.5-2s (100-370x improvement)
+  - Cache hit: 2% → 80-95%
+  - Queue depth: 89 → 5-10
+  - Evicted prefix fetch: 10s recompute → 5-50ms batch_read

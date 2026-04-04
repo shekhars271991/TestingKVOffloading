@@ -137,17 +137,24 @@ export AEROSPIKE_HOST="${AEROSPIKE_HOST:?Set AEROSPIKE_HOST in .env}"
 
 
 # ══════════════════════════════════════════════════════════════════════
-# STEP 0: BUILD CUSTOM vLLM IMAGE (run once, on any machine with Docker)
+# STEP 0: BUILD CUSTOM vLLM IMAGE (run on EACH GPU node)
 # ══════════════════════════════════════════════════════════════════════
-#
-# From the repo root:
-#   cd lmc-aerospike-backend
-#   docker build -f Dockerfile.vllm-aerospike -t vllm-aerospike:latest .
-#
-# Then transfer to GPU nodes:
-#   docker save vllm-aerospike:latest | gzip > vllm-aerospike.tar.gz
-#   # On each GPU node:
-#   docker load < vllm-aerospike.tar.gz
+
+# 0a. Clone the repo (skip if already cloned)
+cd ~
+git clone https://github.com/shekhars271991/TestingKVOffloading.git 2>/dev/null || \
+  (cd ~/TestingKVOffloading && git pull)
+
+# 0b. Pull the base image first
+docker pull lmcache/vllm-openai:v0.4.2
+
+# 0c. Build the custom image with Aerospike plugin
+cd ~/TestingKVOffloading/lmc-aerospike-backend
+docker build -f Dockerfile.vllm-aerospike -t vllm-aerospike:latest .
+
+# 0d. Verify the build succeeded
+docker run --rm vllm-aerospike:latest python -c \
+  "from lmc_aerospike_backend import AerospikeConnectorAdapter; print('Aerospike plugin OK')"
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -269,8 +276,10 @@ sleep 3
 
 mkdir -p /opt/dlami/nvme/huggingface
 
-# 2b. Load images
-docker load < vllm-aerospike.tar.gz    # custom image with Aerospike plugin
+# 2b. Build/pull images (if not already done in Step 0)
+cd ~/TestingKVOffloading/lmc-aerospike-backend
+git pull
+docker build -f Dockerfile.vllm-aerospike -t vllm-aerospike:latest .
 docker pull lmcache/vllm-openai:v0.4.2 # base image for baseline tests
 
 # 2c. Verify GPU

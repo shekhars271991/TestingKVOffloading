@@ -141,18 +141,19 @@ class AerospikeConnector(RemoteConnector):
         return await asyncio.to_thread(self._get_sync, key)
 
     def _put_sync(self, key: CacheEngineKey, memory_obj: MemoryObj) -> None:
-        metadata = RemoteMetadata(
-            shapes=self.meta_shapes,
-            dtypes=self.meta_dtypes,
-            fmt=self.meta_fmt,
-        )
-        metadata_bytes = bytes(metadata.serialize())
-
         kv_buf = memory_obj.byte_array
         if isinstance(kv_buf, memoryview):
             kv_bytes = bytes(kv_buf)
         else:
             kv_bytes = bytes(kv_buf)
+
+        metadata = RemoteMetadata(
+            length=len(kv_bytes),
+            shapes=self.meta_shapes,
+            dtypes=self.meta_dtypes,
+            fmt=self.meta_fmt,
+        )
+        metadata_bytes = bytes(metadata.serialize())
 
         self._client.put(
             self._as_key(key),
@@ -316,18 +317,19 @@ class AerospikeConnector(RemoteConnector):
         for chunk in self._chunk_list(pairs, _MAX_BATCH_SIZE):
             write_records = []
             for key, memory_obj in chunk:
-                metadata = RemoteMetadata(
-                    shapes=self.meta_shapes,
-                    dtypes=self.meta_dtypes,
-                    fmt=self.meta_fmt,
-                )
-                metadata_bytes = bytes(metadata.serialize())
-
                 kv_buf = memory_obj.byte_array
                 if isinstance(kv_buf, memoryview):
                     kv_bytes = bytes(kv_buf)
                 else:
                     kv_bytes = bytes(kv_buf)
+
+                metadata = RemoteMetadata(
+                    length=len(kv_bytes),
+                    shapes=self.meta_shapes,
+                    dtypes=self.meta_dtypes,
+                    fmt=self.meta_fmt,
+                )
+                metadata_bytes = bytes(metadata.serialize())
 
                 write_records.append(
                     batch_helpers.Write(

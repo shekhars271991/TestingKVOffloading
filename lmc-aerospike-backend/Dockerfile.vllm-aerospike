@@ -2,8 +2,10 @@ FROM lmcache/vllm-openai:v0.4.2
 
 COPY . /tmp/lmc-aerospike-backend/
 
-RUN pip install --no-cache-dir --break-system-packages "aerospike>=19.0.0" && \
-    pip install --no-cache-dir --break-system-packages /tmp/lmc-aerospike-backend/ && \
+# Debug: show which python/pip we're using
+RUN which python && python --version && \
+    python -m pip install --no-cache-dir --break-system-packages "aerospike>=19.0.0" && \
+    python -m pip install --no-cache-dir --break-system-packages /tmp/lmc-aerospike-backend/ && \
     rm -rf /tmp/lmc-aerospike-backend/
 
 # Verify the plugin is importable

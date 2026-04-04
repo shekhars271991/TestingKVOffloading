@@ -30,3 +30,6 @@ Thumbs.db
 # Env files
 .env
 .env.*
+
+# SSH keys
+*.pem

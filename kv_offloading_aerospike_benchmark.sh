@@ -453,6 +453,7 @@ docker run -d --name ministral-brain \
   --enforce-eager \
   --trust-remote-code \
   --disable-hybrid-kv-cache-manager \
+  --disable-log-stats \
   --kv-transfer-config \
   '{"kv_connector":"LMCacheConnectorV1","kv_role":"kv_both"}'
 
@@ -567,6 +568,7 @@ docker run -d --name ministral-brain \
   --enforce-eager \
   --trust-remote-code \
   --disable-hybrid-kv-cache-manager \
+  --disable-log-stats \
   --kv-transfer-config \
   '{"kv_connector":"LMCacheConnectorV1","kv_role":"kv_both"}'
 

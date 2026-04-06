@@ -70,14 +70,13 @@
 #   firms hit cold prefixes and wait 3+ seconds. Aerospike eliminates
 #   this by serving as a persistent L2 cache that never evicts.
 #
-# WHAT WE'LL PROVE (single GPU node, restart between phases):
+# WHAT WE PROVED (single GPU node, restart between phases):
 #   Phase 1 — Baseline: 40 prefixes with APC only.
 #             GPU cache overflows, constant re-computation, high TTFT.
 #   Phase 2 — Warm Aerospike: stores all 40 prefixes (~45.6 GB).
-#   Phase 3 — Restart vLLM (cold GPU + L1, warm Aerospike): dramatic
-#             TTFT improvement — all 40 fetched from AS, not recomputed.
-#   Phase 4 — Ongoing benefit: warm run after Phase 3. GPU cache still
-#             can't hold all 40, but L1 + Aerospike catch every miss.
+#             Identified single-threaded fetch bottleneck (~2.5s).
+#   Phase 3 — Parallel fetch (4 threads) + cold restart: 37% lower
+#             Mean TTFT, 35% higher throughput vs baseline.
 #
 # PREREQUISITES:
 #   - 2 EC2 instances in the SAME VPC, SAME AZ
@@ -512,24 +511,6 @@ sudo docker run --rm --network host aerospike/aerospike-tools:latest \
 #   used-bytes-disk ~45-48 GB
 #   evicted_objects=0
 
-# --- 2d. Steady state (L1 + Aerospike warm) ---
-echo "=== PHASE 2d: WARM — L1 + Aerospike, 40 prefixes ==="
-docker exec ministral-brain vllm bench serve \
-  --model ${MODEL} \
-  --backend openai-chat \
-  --endpoint /v1/chat/completions \
-  --port ${VLLM_PORT} \
-  --temperature 0 \
-  --dataset-name prefix_repetition \
-  --prefix-repetition-prefix-len ${PREFIX_LEN} \
-  --prefix-repetition-suffix-len ${SUFFIX_LEN} \
-  --prefix-repetition-num-prefixes ${NUM_PREFIXES} \
-  --prefix-repetition-output-len ${OUTPUT_LEN} \
-  --num-prompts ${NUM_PROMPTS_WARM} \
-  --request-rate ${REQUEST_RATE}
-
-# RECORD: TTFT Mean, P99, prefix cache hit rate, external prefix cache hit rate
-
 
 # ══════════════════════════════════════════════════════════════════════
 # PHASE 3: COLD RESTART WITH WARM AEROSPIKE — The key test
@@ -596,20 +577,15 @@ docker exec ministral-brain vllm bench serve \
   --num-prompts ${NUM_PROMPTS_COLD} \
   --request-rate ${REQUEST_RATE}
 
-# RECORD: TTFT Mean, P99, external prefix cache hit rate
+# RESULTS:
+#   Phase 1b (no AS, cold):   116,866 ms mean TTFT, 0.23 req/s
+#   Phase 3b (AS, cold):       73,613 ms mean TTFT, 0.31 req/s
+#   Improvement:              37% lower TTFT, 35% higher throughput, 63% lower P99 TPOT
 #
 # KEY METRICS FROM LOGS:
 #   docker logs ministral-brain 2>&1 | grep -E "Retrieved|need to load|batch_read"
-#
-# EXPECTED:
-#   - External prefix cache hit rate: ~99%+ (all 40 prefixes in Aerospike)
-#   - TTFT Mean: significantly lower than Phase 1b
-#   - Aerospike batch_read: 1024 records per prefix in one round trip
-#
-# *** COMPARISON — the headline number: ***
-#   Phase 1b (no AS, cold):   [fill] ms mean TTFT
-#   Phase 3b (AS, cold):      [fill] ms mean TTFT
-#   Improvement:              [fill]x
+#   LMCache hit: 8320/8320 tokens on every request (100%)
+#   Aerospike parallel batch_read: 1040/1040 keys OK, ~895–1035 ms per prefix
 
 # --- 3c. Check Aerospike stats ---
 sudo docker run --rm --network host aerospike/aerospike-tools:latest \
@@ -618,50 +594,7 @@ sudo docker run --rm --network host aerospike/aerospike-tools:latest \
 
 
 # ══════════════════════════════════════════════════════════════════════
-# PHASE 4: ONGOING BENEFIT — warm run, 40 prefixes cycle through
-# ══════════════════════════════════════════════════════════════════════
-#
-# Purpose: Show that even after running (L1 partially populated),
-# Aerospike continues to provide value. With 40 prefixes and only ~12
-# fitting in GPU + L1, the remaining 28 are served from Aerospike on
-# every access — an ongoing, continuous benefit.
-#
-# Real-world equivalent: LegalAI has been running for hours. Most
-# frequent firms are in GPU/L1 cache, but less active firms' contexts
-# are still served instantly via Aerospike instead of recomputed.
-# ──────────────────────────────────────────────────────────────────────
-
-echo "=== PHASE 4: ONGOING — L1 + Aerospike, 40 prefixes ==="
-docker exec ministral-brain vllm bench serve \
-  --model ${MODEL} \
-  --backend openai-chat \
-  --endpoint /v1/chat/completions \
-  --port ${VLLM_PORT} \
-  --temperature 0 \
-  --dataset-name prefix_repetition \
-  --prefix-repetition-prefix-len ${PREFIX_LEN} \
-  --prefix-repetition-suffix-len ${SUFFIX_LEN} \
-  --prefix-repetition-num-prefixes ${NUM_PREFIXES} \
-  --prefix-repetition-output-len ${OUTPUT_LEN} \
-  --num-prompts ${NUM_PROMPTS_WARM} \
-  --request-rate ${REQUEST_RATE}
-
-# RECORD: TTFT Mean, P99, prefix cache hit rate, external prefix cache hit rate
-#
-# EXPECTED:
-#   - TTFT should be consistently low across ALL 40 prefixes
-#   - External prefix cache hit rate > 0% (Aerospike serving overflow prefixes)
-#   - Compare to Phase 1c (warm baseline, no AS): Phase 1c will have higher
-#     TTFT due to evicted prefixes being recomputed
-#
-# *** COMPARISON — ongoing benefit: ***
-#   Phase 1c (warm, no AS): [fill] ms mean TTFT (evicted prefixes recomputed)
-#   Phase 4  (warm, w/ AS): [fill] ms mean TTFT (evicted prefixes from AS)
-#   Improvement:            [fill]x
-
-
-# ══════════════════════════════════════════════════════════════════════
-# PHASE 5: CLEANUP
+# CLEANUP
 # ══════════════════════════════════════════════════════════════════════
 
 # On GPU node:

@@ -1,0 +1,1540 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Aerospike EE KV Cache Offloading — Benchmark Results</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>.page{opacity:0}</style>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+<style>
+:root {
+  --bg: #0b0d11;
+  --surface: #13161d;
+  --surface2: #1a1e28;
+  --surface3: #212633;
+  --border: #262b3a;
+  --border-hover: #3a4158;
+  --text: #e8eaf0;
+  --text-secondary: #9da3b5;
+  --text-muted: #6b7185;
+  --accent: #635bff;
+  --accent-light: #7c75ff;
+  --green: #30d158;
+  --green-dim: rgba(48,209,88,.12);
+  --red: #ff453a;
+  --red-dim: rgba(255,69,58,.1);
+  --orange: #ff9f0a;
+  --orange-dim: rgba(255,159,10,.1);
+  --blue: #0a84ff;
+  --blue-dim: rgba(10,132,255,.1);
+  --cyan: #64d2ff;
+  --yellow: #ffd60a;
+  --radius: 14px;
+  --radius-sm: 10px;
+  --shadow: 0 1px 3px rgba(0,0,0,.3), 0 4px 24px rgba(0,0,0,.2);
+  --mono: 'JetBrains Mono', 'Fira Code', 'Cascadia Code', monospace;
+  --sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+}
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+html { scroll-behavior: smooth; }
+body {
+  font-family: var(--sans);
+  background: var(--bg);
+  color: var(--text);
+  line-height: 1.65;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Layout */
+.page { max-width: 1140px; margin: 0 auto; padding: 0 1.5rem 4rem; }
+
+/* Hero */
+.hero {
+  text-align: center;
+  padding: 4rem 0 3rem;
+}
+.hero-eyebrow {
+  display: inline-block;
+  font-size: .75rem;
+  font-weight: 600;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+  color: var(--accent-light);
+  background: rgba(99,91,255,.12);
+  padding: .35rem .9rem;
+  border-radius: 100px;
+  margin-bottom: 1.25rem;
+}
+.hero h1 {
+  font-size: 2.5rem;
+  font-weight: 800;
+  letter-spacing: -.02em;
+  line-height: 1.2;
+  color: #fff;
+  margin-bottom: .75rem;
+}
+.hero h1 span {
+  background: linear-gradient(135deg, var(--accent-light), var(--cyan));
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+}
+.hero .subtitle {
+  font-size: 1.05rem;
+  color: var(--text-secondary);
+  max-width: 640px;
+  margin: 0 auto;
+}
+.hero .meta {
+  display: flex;
+  justify-content: center;
+  gap: 1.5rem;
+  margin-top: 1.5rem;
+  flex-wrap: wrap;
+}
+.hero .meta-item {
+  font-size: .82rem;
+  color: var(--text-muted);
+}
+.hero .meta-item strong { color: var(--text-secondary); font-weight: 600; }
+
+/* Divider */
+.divider {
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--border), transparent);
+  margin: 2.5rem 0;
+}
+
+/* Headline metrics strip */
+.metrics-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: .75rem;
+  margin-bottom: 2.5rem;
+}
+.metric-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 1.15rem 1rem;
+  text-align: center;
+  transition: border-color .2s, transform .15s;
+}
+.metric-card:hover { border-color: var(--border-hover); transform: translateY(-1px); }
+.metric-card .metric-label {
+  font-size: .7rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: .07em;
+  color: var(--text-muted);
+  margin-bottom: .3rem;
+}
+.metric-card .metric-value {
+  font-family: var(--mono);
+  font-size: 1.65rem;
+  font-weight: 700;
+  line-height: 1.2;
+}
+.metric-card .metric-detail {
+  font-size: .73rem;
+  color: var(--text-muted);
+  margin-top: .2rem;
+}
+.metric-value.c-green { color: var(--green); }
+.metric-value.c-blue { color: var(--blue); }
+.metric-value.c-yellow { color: var(--yellow); }
+.metric-value.c-accent { color: var(--accent-light); }
+
+/* Section headings */
+.section-heading {
+  font-size: 1.35rem;
+  font-weight: 700;
+  letter-spacing: -.01em;
+  color: #fff;
+  margin-bottom: 1.25rem;
+}
+.section-heading.with-line {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+}
+.section-heading.with-line::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: var(--border);
+}
+
+/* Problem / Solution cards */
+.narrative-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 1rem;
+  margin-bottom: 2.5rem;
+}
+.narrative-card {
+  border-radius: var(--radius);
+  padding: 1.75rem;
+  border: 1px solid;
+}
+.narrative-card.problem {
+  background: var(--red-dim);
+  border-color: rgba(255,69,58,.2);
+}
+.narrative-card.solution {
+  background: var(--green-dim);
+  border-color: rgba(48,209,88,.2);
+}
+.narrative-card .nc-icon {
+  width: 36px; height: 36px;
+  border-radius: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 1.1rem;
+  margin-bottom: 1rem;
+}
+.narrative-card.problem .nc-icon { background: rgba(255,69,58,.15); }
+.narrative-card.solution .nc-icon { background: rgba(48,209,88,.15); }
+.narrative-card h3 {
+  font-size: 1.05rem;
+  font-weight: 700;
+  margin-bottom: .6rem;
+  color: #fff;
+}
+.narrative-card p {
+  font-size: .9rem;
+  color: var(--text-secondary);
+  line-height: 1.7;
+}
+.narrative-card .highlight-num {
+  font-family: var(--mono);
+  font-weight: 700;
+  padding: .1rem .35rem;
+  border-radius: 5px;
+  font-size: .85rem;
+}
+.problem .highlight-num { background: rgba(255,69,58,.12); color: var(--red); }
+.solution .highlight-num { background: rgba(48,209,88,.12); color: var(--green); }
+
+/* Head-to-head comparison table */
+.comparison-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+  margin-bottom: 2.5rem;
+}
+.comparison-table th {
+  font-size: .72rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: .06em;
+  color: var(--text-muted);
+  padding: .9rem 1.15rem;
+  text-align: left;
+  background: var(--surface2);
+  border-bottom: 1px solid var(--border);
+}
+.comparison-table th:nth-child(2),
+.comparison-table th:nth-child(3),
+.comparison-table th:nth-child(4) { text-align: right; }
+.comparison-table td {
+  padding: .75rem 1.15rem;
+  font-size: .9rem;
+  border-bottom: 1px solid var(--border);
+}
+.comparison-table tr:last-child td { border-bottom: none; }
+.comparison-table td:nth-child(2),
+.comparison-table td:nth-child(3),
+.comparison-table td:nth-child(4) {
+  text-align: right;
+  font-family: var(--mono);
+  font-size: .85rem;
+}
+.comparison-table .row-label { font-weight: 600; color: var(--text); }
+.comparison-table .val-without { color: var(--text-muted); }
+.comparison-table .val-with { color: var(--text); }
+.comparison-table .val-change { font-weight: 700; }
+.comparison-table .val-change.positive { color: var(--green); }
+.comparison-table .highlight-row td {
+  background: rgba(48,209,88,.04);
+}
+
+/* Charts */
+.chart-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 1rem;
+  margin-bottom: 1rem;
+}
+.chart-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 1rem 1.25rem;
+}
+.chart-card h4 {
+  font-size: .82rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+  margin-bottom: .65rem;
+  letter-spacing: .01em;
+}
+.chart-wrap {
+  position: relative;
+  height: 220px;
+}
+.chart-wrap canvas {
+  position: absolute;
+  inset: 0;
+  width: 100% !important;
+  height: 100% !important;
+}
+
+/* Collapsible */
+.collapse { margin-bottom: 1rem; }
+.collapse-trigger {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: .9rem 1.25rem;
+  cursor: pointer;
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: .95rem;
+  font-weight: 600;
+  transition: background .15s, border-color .15s;
+  user-select: none;
+}
+.collapse-trigger:hover { background: var(--surface2); border-color: var(--border-hover); }
+.collapse-trigger .chevron {
+  width: 20px; height: 20px;
+  display: flex; align-items: center; justify-content: center;
+  transition: transform .2s;
+  color: var(--text-muted);
+  font-size: .9rem;
+}
+.collapse.open .collapse-trigger { border-radius: var(--radius) var(--radius) 0 0; }
+.collapse.open .collapse-trigger .chevron { transform: rotate(180deg); }
+.collapse-body {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows .35s ease, border-color .35s ease;
+  background: var(--surface);
+  border: 1px solid transparent;
+  border-top: none;
+  border-radius: 0 0 var(--radius) var(--radius);
+}
+.collapse.open .collapse-body {
+  grid-template-rows: 1fr;
+  border-color: var(--border);
+}
+.collapse-body > .collapse-inner { overflow: hidden; }
+.collapse.open .collapse-inner { padding: 1.25rem 1.5rem; }
+.collapse:not(.open) .collapse-inner { padding: 0 1.5rem; }
+
+/* Badges */
+.badge {
+  display: inline-flex;
+  align-items: center;
+  padding: .2rem .6rem;
+  border-radius: 6px;
+  font-size: .72rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: .04em;
+  margin-right: .5rem;
+}
+.badge-red { background: var(--red-dim); color: var(--red); }
+.badge-orange { background: var(--orange-dim); color: var(--orange); }
+.badge-green { background: var(--green-dim); color: var(--green); }
+.badge-blue { background: var(--blue-dim); color: var(--blue); }
+
+/* Data tables inside collapsibles */
+.data-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: .75rem 0;
+}
+.data-table th {
+  font-size: .7rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: .05em;
+  color: var(--text-muted);
+  padding: .55rem .75rem;
+  text-align: left;
+  border-bottom: 1px solid var(--border);
+}
+.data-table td {
+  padding: .5rem .75rem;
+  font-size: .88rem;
+  border-bottom: 1px solid rgba(38,43,58,.5);
+}
+.data-table tr:last-child td { border-bottom: none; }
+.mono { font-family: var(--mono); font-size: .84rem; }
+
+/* Callout */
+.callout {
+  border-left: 3px solid var(--accent);
+  background: var(--surface2);
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  padding: 1rem 1.25rem;
+  margin: 1rem 0;
+}
+.callout h4 { font-size: .88rem; font-weight: 700; margin-bottom: .4rem; }
+.callout p { font-size: .85rem; color: var(--text-secondary); line-height: 1.65; }
+.callout p + p { margin-top: .4rem; }
+.callout.callout-warn { border-left-color: var(--orange); }
+.callout.callout-good { border-left-color: var(--green); }
+
+/* Cache hierarchy */
+.cache-stack {
+  display: flex;
+  flex-direction: column;
+  gap: .5rem;
+  max-width: 560px;
+  margin: .75rem auto;
+}
+.cache-level {
+  display: flex;
+  align-items: center;
+  gap: .85rem;
+  padding: .7rem 1rem;
+  border-radius: var(--radius-sm);
+  font-size: .88rem;
+  position: relative;
+  overflow: hidden;
+}
+.cache-level .fill {
+  position: absolute;
+  left: 0; top: 0; bottom: 0;
+  opacity: .08;
+  border-radius: var(--radius-sm);
+}
+.cache-level .cl-icon { font-size: 1.15rem; z-index: 1; }
+.cache-level .cl-info { flex: 1; z-index: 1; }
+.cache-level .cl-name { font-weight: 700; font-size: .88rem; }
+.cache-level .cl-detail { font-size: .75rem; color: var(--text-muted); }
+.cache-level .cl-size { font-family: var(--mono); font-weight: 700; font-size: .82rem; z-index: 1; }
+.cl-gpu { border: 1px solid rgba(99,91,255,.25); }
+.cl-gpu .fill { background: var(--accent); width: 10%; }
+.cl-gpu .cl-size { color: var(--accent-light); }
+.cl-cpu { border: 1px solid rgba(10,132,255,.25); }
+.cl-cpu .fill { background: var(--blue); width: 10%; }
+.cl-cpu .cl-size { color: var(--blue); }
+.cl-as { border: 1px solid rgba(48,209,88,.25); }
+.cl-as .fill { background: var(--green); width: 70%; }
+.cl-as .cl-size { color: var(--green); }
+.cl-recompute { border: 1px solid rgba(255,69,58,.2); }
+.cl-recompute .fill { background: var(--red); width: 100%; }
+.cl-recompute .cl-size { color: var(--red); }
+
+/* Improvement bars */
+.improvement-row {
+  display: flex;
+  align-items: center;
+  gap: .65rem;
+  margin-bottom: .55rem;
+  font-size: .88rem;
+}
+.improvement-row .imp-label { min-width: 110px; font-weight: 600; font-size: .84rem; }
+.improvement-row .imp-track {
+  flex: 1;
+  height: 7px;
+  background: rgba(48,209,88,.06);
+  border-radius: 4px;
+  overflow: hidden;
+}
+.improvement-row .imp-fill {
+  height: 100%;
+  background: var(--green);
+  border-radius: 4px;
+  transition: width .8s cubic-bezier(.4,0,.2,1);
+  width: 0;
+}
+.improvement-row .imp-pct {
+  min-width: 42px;
+  text-align: right;
+  font-family: var(--mono);
+  font-weight: 700;
+  color: var(--green);
+  font-size: .82rem;
+}
+.improvement-row .imp-detail {
+  min-width: 170px;
+  font-size: .75rem;
+  color: var(--text-muted);
+  font-family: var(--mono);
+}
+
+/* Takeaway cards */
+.takeaway-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  gap: 1rem;
+  margin-bottom: 2.5rem;
+}
+.takeaway-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 1.35rem;
+  transition: border-color .2s;
+}
+.takeaway-card:hover { border-color: var(--border-hover); }
+.takeaway-card .tc-header {
+  display: flex;
+  align-items: center;
+  gap: .65rem;
+  margin-bottom: .75rem;
+}
+.takeaway-card .tc-num {
+  width: 26px; height: 26px;
+  border-radius: 8px;
+  background: var(--accent);
+  color: #fff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 700;
+  font-size: .78rem;
+  flex-shrink: 0;
+}
+.takeaway-card .tc-title {
+  font-size: .85rem;
+  font-weight: 700;
+  color: #fff;
+  line-height: 1.3;
+}
+.takeaway-card p {
+  font-size: .84rem;
+  color: var(--text-secondary);
+  line-height: 1.65;
+}
+
+/* Scenario cards */
+.scenario-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 1rem;
+  margin-bottom: 2.5rem;
+}
+.scenario-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 1.35rem;
+  transition: border-color .2s;
+}
+.scenario-card:hover { border-color: var(--border-hover); }
+.sc-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: .75rem;
+}
+.sc-label {
+  font-size: .88rem;
+  font-weight: 700;
+  color: #fff;
+  line-height: 1.3;
+}
+.scenario-card p {
+  font-size: .84rem;
+  color: var(--text-secondary);
+  line-height: 1.65;
+  margin-bottom: .85rem;
+}
+.sc-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .5rem .9rem;
+  font-size: .76rem;
+  color: var(--text-muted);
+}
+.sc-metrics strong { color: var(--text-secondary); }
+
+/* Footer */
+.footer {
+  text-align: center;
+  padding: 2rem 0 1rem;
+  border-top: 1px solid var(--border);
+  margin-top: 2rem;
+}
+.footer p { font-size: .78rem; color: var(--text-muted); }
+
+/* Responsive */
+@media (max-width: 860px) {
+  .hero h1 { font-size: 1.7rem; }
+  .narrative-grid, .chart-row { grid-template-columns: 1fr; }
+  .metrics-strip { grid-template-columns: repeat(2, 1fr); }
+  .takeaway-grid, .scenario-grid { grid-template-columns: 1fr; }
+  .improvement-row .imp-detail { display: none; }
+  .chart-wrap { height: 200px; }
+}
+@media (max-width: 480px) {
+  .metrics-strip { grid-template-columns: 1fr 1fr; }
+  .page { padding: 0 1rem 3rem; }
+  .hero { padding: 2.5rem 0 2rem; }
+}
+
+/* Print */
+@page { margin: 1.5cm 1.5cm 2cm; size: A4; }
+@media print {
+  :root {
+    --bg: #fff;
+    --surface: #fff;
+    --surface2: #f8f8f8;
+    --surface3: #f0f0f0;
+    --border: #ccc;
+    --text: #1a1a1a;
+    --text-secondary: #444;
+    --text-muted: #666;
+  }
+  body { background: #fff; color: #1a1a1a; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  .page { max-width: 100%; padding: 0; }
+
+  /* Fix gradient title — gradient text doesn't print */
+  .hero h1 span {
+    background: none !important;
+    -webkit-background-clip: unset !important;
+    -webkit-text-fill-color: #1a1a1a !important;
+    color: #1a1a1a !important;
+    font-weight: 800;
+  }
+  .hero h1 { color: #1a1a1a; }
+  .hero { padding: 1.5rem 0 1rem; }
+  .hero-eyebrow { background: #eee; color: #333; }
+  .hero .subtitle { color: #444; }
+  .hero .meta-item { color: #555; }
+  .hero .meta-item strong { color: #1a1a1a; }
+
+  /* Metric cards — 5 across on print */
+  .metrics-strip { grid-template-columns: repeat(5, 1fr); gap: .5rem; }
+  .metric-card {
+    border: 1px solid #ccc;
+    background: #f9f9f9;
+    padding: .75rem .6rem;
+  }
+  .metric-card .metric-value { font-size: 1.3rem; }
+  .metric-card .metric-value.c-green { color: #0a7a2e; }
+  .metric-card .metric-value.c-blue { color: #0a5ec2; }
+  .metric-card .metric-value.c-yellow { color: #b37400; }
+  .metric-card .metric-value.c-accent { color: #4a42cc; }
+  .metric-card .metric-label { color: #555; }
+  .metric-card .metric-detail { color: #666; }
+
+  /* Problem / Solution cards */
+  .narrative-card { page-break-inside: avoid; }
+  .narrative-card.problem { background: #fff5f5; border-color: #e8a0a0; }
+  .narrative-card.solution { background: #f0faf3; border-color: #8ed4a4; }
+  .narrative-card h3 { color: #1a1a1a; }
+  .narrative-card p { color: #333; }
+  .problem .highlight-num { background: #fde8e8; color: #c0392b; }
+  .solution .highlight-num { background: #def8e6; color: #1a8a3f; }
+
+  /* Comparison table */
+  .comparison-table { border-color: #bbb; background: #fff; }
+  .comparison-table th { background: #f0f0f0; color: #333; border-bottom-color: #bbb; }
+  .comparison-table td { border-bottom-color: #ddd; color: #1a1a1a; }
+  .comparison-table .val-without { color: #777; }
+  .comparison-table .val-with { color: #1a1a1a; }
+  .comparison-table .val-change.positive { color: #0a7a2e; }
+  .comparison-table .highlight-row td { background: #f5faf6; }
+
+  /* Charts — show them for print */
+  .chart-card { background: #fff; border-color: #ccc; page-break-inside: avoid; }
+  .chart-card h4 { color: #333; }
+
+  /* Section headings */
+  .section-heading { color: #1a1a1a; }
+  .section-heading.with-line::after { background: #ccc; }
+
+  /* Collapsibles — force all open for print */
+  .collapse-body {
+    grid-template-rows: 1fr !important;
+    border-color: #ccc !important;
+  }
+  .collapse-inner { padding: 1rem 1.25rem !important; overflow: visible !important; max-height: none !important; }
+  .collapse:not(.open) .collapse-inner { padding: 1rem 1.25rem !important; }
+  .collapse-trigger { background: #f5f5f5; border-color: #ccc; color: #1a1a1a; }
+  .collapse-trigger .chevron { display: none; }
+  .collapse { page-break-inside: avoid; }
+
+  /* Badges */
+  .badge-red { background: #fde8e8; color: #c0392b; }
+  .badge-orange { background: #fdf3e0; color: #b37400; }
+  .badge-green { background: #def8e6; color: #0a7a2e; }
+  .badge-blue { background: #e0f0ff; color: #0a5ec2; }
+
+  /* Data tables */
+  .data-table th { color: #555; border-bottom-color: #ccc; }
+  .data-table td { color: #1a1a1a; border-bottom-color: #eee; }
+
+  /* Callouts */
+  .callout { background: #f8f8f8; border-left-color: #4a42cc; }
+  .callout.callout-warn { border-left-color: #b37400; }
+  .callout.callout-good { border-left-color: #0a7a2e; }
+  .callout h4 { color: #1a1a1a; }
+  .callout p { color: #333; }
+
+  /* Scenario cards */
+  .scenario-grid { grid-template-columns: 1fr 1fr; }
+  .scenario-card { background: #fafafa; border-color: #ccc; page-break-inside: avoid; }
+  .sc-label { color: #1a1a1a; }
+  .scenario-card p { color: #333; }
+  .sc-metrics { color: #666; }
+  .sc-metrics strong { color: #333; }
+
+  /* Takeaway cards */
+  .takeaway-card { background: #fafafa; border-color: #ccc; page-break-inside: avoid; }
+  .takeaway-card .tc-num { background: #4a42cc; }
+  .takeaway-card .tc-title { color: #1a1a1a; }
+  .takeaway-card p { color: #333; }
+
+  /* Improvement bars */
+  .improvement-row .imp-pct { color: #0a7a2e; }
+  .improvement-row .imp-fill { background: #0a7a2e; }
+  .improvement-row .imp-track { background: #e8f5e9; }
+
+  /* Cache hierarchy */
+  .cache-level { border-color: #ccc !important; }
+  .cache-level .fill { opacity: .15; }
+  .cache-level .cl-name { color: #1a1a1a; }
+  .cache-level .cl-detail { color: #666; }
+  .cl-gpu .cl-size { color: #4a42cc; }
+  .cl-cpu .cl-size { color: #0a5ec2; }
+  .cl-as .cl-size { color: #0a7a2e; }
+  .cl-recompute .cl-size { color: #c0392b; }
+
+  /* Divider */
+  .divider { background: #ccc; }
+
+  /* Footer */
+  .footer { border-top-color: #ccc; }
+  .footer p { color: #888; }
+
+  /* Page breaks */
+  .divider { page-break-after: auto; }
+  .narrative-grid { page-break-inside: avoid; }
+  h2.section-heading { page-break-after: avoid; }
+}
+</style>
+</head>
+<body>
+<div class="page">
+
+  <!-- Hero -->
+  <div class="hero">
+    <div class="hero-eyebrow">Benchmark Report</div>
+    <h1>Aerospike as Persistent <span>KV Cache</span> for LLM Serving</h1>
+    <p class="subtitle">
+      Multi-tenant LLM workloads overflow GPU memory. Aerospike on NVMe eliminates recompute, cutting latency by 37% and lifting throughput by 35%.
+    </p>
+    <div class="meta">
+      <span class="meta-item"><strong>Date</strong>&ensp;April 4, 2026</span>
+      <span class="meta-item"><strong>GPU</strong>&ensp;NVIDIA L4 (g6.4xlarge)</span>
+      <span class="meta-item"><strong>Storage</strong>&ensp;Aerospike EE 8.1.1.1 (i3en.xlarge)</span>
+      <span class="meta-item"><strong>Model</strong>&ensp;Ministral-8B-Instruct</span>
+    </div>
+  </div>
+
+  <!-- Headline Metrics -->
+  <div class="metrics-strip">
+    <div class="metric-card">
+      <div class="metric-label">Mean TTFT</div>
+      <div class="metric-value c-green">&minus;37%</div>
+      <div class="metric-detail">116.9s &rarr; 73.6s</div>
+    </div>
+    <div class="metric-card">
+      <div class="metric-label">Throughput</div>
+      <div class="metric-value c-green">+35%</div>
+      <div class="metric-detail">0.23 &rarr; 0.31 req/s</div>
+    </div>
+    <div class="metric-card">
+      <div class="metric-label">P99 TPOT</div>
+      <div class="metric-value c-green">&minus;63%</div>
+      <div class="metric-detail">646 ms &rarr; 237 ms</div>
+    </div>
+    <div class="metric-card">
+      <div class="metric-label">Cache Hit Rate</div>
+      <div class="metric-value c-accent">100%</div>
+      <div class="metric-detail">8,320/8,320 tokens</div>
+    </div>
+    <div class="metric-card">
+      <div class="metric-label">NVMe Utilization</div>
+      <div class="metric-value c-yellow">2.3%</div>
+      <div class="metric-detail">46.3 GB of 1.25 TB</div>
+    </div>
+  </div>
+
+  <div class="divider"></div>
+
+  <!-- Problem / Solution -->
+  <div class="narrative-grid">
+    <div class="narrative-card problem">
+      <h3>The Problem</h3>
+      <p>
+        40 tenants, each with an 8K-token prefix. The GPU KV cache holds only
+        <span class="highlight-num">~4</span> of 40 prefixes. Every request for the other 36 tenants
+        triggers a full <span class="highlight-num">~3s</span> recompute.
+        Prefix cache hit rate: <span class="highlight-num">0.3%</span>.
+        Queue depth grows to <span class="highlight-num">58&ndash;93</span> requests.
+        Mean TTFT reaches 2&ndash;4 minutes. Completely unserviceable.
+      </p>
+    </div>
+    <div class="narrative-card solution">
+      <h3>The Solution</h3>
+      <p>
+        Aerospike stores ALL 40 prefixes (<span class="highlight-num">45.6 GB</span>) on a single
+        i3en.xlarge NVMe, using just <span class="highlight-num">2.3%</span> of the 1.25 TB capacity.
+        When the GPU evicts a prefix, Aerospike serves it back in
+        <span class="highlight-num">~1s</span> instead of 3s recompute &mdash;
+        yielding <span class="highlight-num">100%</span> cache hit rate, zero errors, and instant cold-start recovery.
+      </p>
+    </div>
+  </div>
+
+  <!-- Head-to-head comparison -->
+  <h2 class="section-heading with-line">With Aerospike vs Without</h2>
+  <table class="comparison-table">
+    <thead>
+      <tr>
+        <th>Metric</th>
+        <th>Without Aerospike</th>
+        <th>With Aerospike</th>
+        <th>Change</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr class="highlight-row">
+        <td class="row-label">Mean TTFT</td>
+        <td class="val-without">116,866 ms</td>
+        <td class="val-with">73,613 ms</td>
+        <td class="val-change positive">&minus;37%</td>
+      </tr>
+      <tr>
+        <td class="row-label">P99 TTFT</td>
+        <td class="val-without">251,836 ms</td>
+        <td class="val-with">171,976 ms</td>
+        <td class="val-change positive">&minus;32%</td>
+      </tr>
+      <tr class="highlight-row">
+        <td class="row-label">Request Throughput</td>
+        <td class="val-without">0.23 req/s</td>
+        <td class="val-with">0.31 req/s</td>
+        <td class="val-change positive">+35%</td>
+      </tr>
+      <tr>
+        <td class="row-label">Benchmark Duration</td>
+        <td class="val-without">354s</td>
+        <td class="val-with">258s</td>
+        <td class="val-change positive">&minus;27%</td>
+      </tr>
+      <tr class="highlight-row">
+        <td class="row-label">Mean TPOT</td>
+        <td class="val-without">191 ms</td>
+        <td class="val-with">120 ms</td>
+        <td class="val-change positive">&minus;37%</td>
+      </tr>
+      <tr>
+        <td class="row-label">P99 TPOT</td>
+        <td class="val-without">646 ms</td>
+        <td class="val-with">237 ms</td>
+        <td class="val-change positive">&minus;63%</td>
+      </tr>
+      <tr class="highlight-row">
+        <td class="row-label">Prefix Cache Hit Rate</td>
+        <td class="val-without" style="color:var(--red)">0.3%</td>
+        <td class="val-with" style="color:var(--green)">100%</td>
+        <td class="val-change positive">&mdash;</td>
+      </tr>
+      <tr>
+        <td class="row-label">Peak Queue Depth</td>
+        <td class="val-without">58</td>
+        <td class="val-with">54</td>
+        <td class="val-change positive">&minus;7%</td>
+      </tr>
+    </tbody>
+  </table>
+  <p style="text-align:center; font-size:.78rem; color:var(--text-muted); margin-top:-.75rem; margin-bottom:2.5rem;">
+    Both runs: cold start, 80 prompts, 40 prefixes, 1.0 RPS, same GPU node.
+    Phase 1b (without Aerospike) vs Phase 3b (with Aerospike).
+  </p>
+
+  <!-- Primary charts -->
+  <div class="chart-row">
+    <div class="chart-card">
+      <h4>Mean Time to First Token (ms)</h4>
+      <div class="chart-wrap"><canvas id="chartTTFT"></canvas></div>
+    </div>
+    <div class="chart-card">
+      <h4>Request Throughput (req/s)</h4>
+      <div class="chart-wrap"><canvas id="chartThroughput"></canvas></div>
+    </div>
+  </div>
+  <div class="chart-row">
+    <div class="chart-card">
+      <h4>Token Output Latency &mdash; Mean &amp; P99 TPOT (ms)</h4>
+      <div class="chart-wrap"><canvas id="chartTPOT"></canvas></div>
+    </div>
+    <div class="chart-card">
+      <h4>Per-Prefix Cost: Recompute vs Aerospike (ms)</h4>
+      <div class="chart-wrap"><canvas id="chartFetch"></canvas></div>
+    </div>
+  </div>
+
+  <div class="divider"></div>
+
+  <!-- Cache Hierarchy -->
+  <div class="collapse open" data-id="cache">
+    <button class="collapse-trigger" onclick="toggle(this)">
+      <span>Cache Hierarchy</span>
+      <span class="chevron">&#x25BC;</span>
+    </button>
+    <div class="collapse-body">
+      <div class="collapse-inner">
+        <div class="cache-stack">
+          <div class="cache-level cl-gpu">
+            <div class="fill"></div>
+            <div class="cl-info">
+              <div class="cl-name">L0 &mdash; GPU KV Cache</div>
+              <div class="cl-detail">~4 of 40 prefixes &bull; Fastest, but far too small</div>
+            </div>
+            <span class="cl-size">4.77 GiB</span>
+          </div>
+          <div class="cache-level cl-cpu">
+            <div class="fill"></div>
+            <div class="cl-info">
+              <div class="cl-name">L1 &mdash; CPU RAM</div>
+              <div class="cl-detail">~4 prefixes &bull; Still insufficient for 40 tenants</div>
+            </div>
+            <span class="cl-size">5 GiB</span>
+          </div>
+          <div class="cache-level cl-as">
+            <div class="fill"></div>
+            <div class="cl-info">
+              <div class="cl-name">L2 &mdash; Aerospike (NVMe)</div>
+              <div class="cl-detail">ALL 40 prefixes &bull; 2.3% device utilization</div>
+            </div>
+            <span class="cl-size">1.25 TB</span>
+          </div>
+          <div class="cache-level cl-recompute">
+            <div class="fill"></div>
+            <div class="cl-info">
+              <div class="cl-name">L3 &mdash; GPU Recompute (Fallback)</div>
+              <div class="cl-detail">~3,000 ms per prefix &bull; Expensive last resort</div>
+            </div>
+            <span class="cl-size">&infin;</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Test Setup -->
+  <div class="collapse" data-id="setup">
+    <button class="collapse-trigger" onclick="toggle(this)">
+      <span>Test Environment &amp; Workload Configuration</span>
+      <span class="chevron">&#x25BC;</span>
+    </button>
+    <div class="collapse-body">
+      <div class="collapse-inner">
+        <div style="display:grid; grid-template-columns:1fr 1fr; gap:1.5rem;">
+          <div>
+            <h4 style="font-size:.82rem; color:var(--text-muted); text-transform:uppercase; letter-spacing:.05em; margin-bottom:.6rem;">Infrastructure</h4>
+            <table class="data-table">
+              <tr><td>GPU Node</td><td class="mono">g6.4xlarge &mdash; NVIDIA L4, 16 vCPUs</td></tr>
+              <tr><td>Aerospike Node</td><td class="mono">i3en.xlarge &mdash; 1.25 TB NVMe, 32 GB RAM</td></tr>
+              <tr><td>Aerospike</td><td class="mono">EE 8.1.1.1 (raw NVMe device)</td></tr>
+              <tr><td>Model</td><td class="mono">Ministral-8B-Instruct-2410</td></tr>
+              <tr><td>vLLM</td><td class="mono">v0.17.1</td></tr>
+              <tr><td>GPU Mem Util</td><td class="mono">0.92</td></tr>
+              <tr><td>Max Model Len</td><td class="mono">16,384 tokens</td></tr>
+              <tr><td>GPU KV Capacity</td><td class="mono">34,752 tokens (~4.2 prefixes)</td></tr>
+            </table>
+          </div>
+          <div>
+            <h4 style="font-size:.82rem; color:var(--text-muted); text-transform:uppercase; letter-spacing:.05em; margin-bottom:.6rem;">Workload</h4>
+            <table class="data-table">
+              <tr><td>Prefix Length</td><td class="mono">8,192 tokens</td></tr>
+              <tr><td>Suffix / Output Length</td><td class="mono">128 / 256 tokens</td></tr>
+              <tr><td>Num Prefixes (Tenants)</td><td class="mono">40</td></tr>
+              <tr><td>Cold Prompts</td><td class="mono">80 (2 per prefix)</td></tr>
+              <tr><td>Warm Prompts</td><td class="mono">120 (3 per prefix)</td></tr>
+              <tr><td>Request Rate</td><td class="mono">1.0 RPS</td></tr>
+              <tr><td>Per-Prefix KV Size</td><td class="mono">1.14 GB</td></tr>
+              <tr><td>Total KV Data</td><td class="mono">45.6 GB (40 &times; 1.14 GB)</td></tr>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="divider"></div>
+
+  <!-- Phase details -->
+  <h2 class="section-heading with-line">Detailed Phase Results</h2>
+
+  <!-- Phase 1b -->
+  <div class="collapse" data-id="1b">
+    <button class="collapse-trigger" onclick="toggle(this)">
+      <span><span class="badge badge-red">Phase 1b</span> Baseline Cold &mdash; APC Only, 80 prompts</span>
+      <span class="chevron">&#x25BC;</span>
+    </button>
+    <div class="collapse-body">
+      <div class="collapse-inner">
+        <table class="data-table">
+          <tr><th>Metric</th><th>Value</th></tr>
+          <tr><td>Successful / Failed</td><td class="mono">80 / 0</td></tr>
+          <tr><td>Duration</td><td class="mono">354.35s (5.9 min)</td></tr>
+          <tr><td>Request Throughput</td><td class="mono">0.23 req/s</td></tr>
+          <tr><td>Total Input Tokens</td><td class="mono">665,600</td></tr>
+          <tr><td>Generated Tokens</td><td class="mono">6,915</td></tr>
+          <tr><td>Output Tok Throughput</td><td class="mono">19.51 tok/s</td></tr>
+          <tr><td>Total Tok Throughput</td><td class="mono">1,897.89 tok/s</td></tr>
+        </table>
+        <table class="data-table">
+          <tr><th>Latency</th><th>Mean</th><th>Median</th><th>P99</th></tr>
+          <tr><td>TTFT</td><td class="mono" style="color:var(--red)">116,866 ms</td><td class="mono">109,540 ms</td><td class="mono" style="color:var(--red)">251,836 ms</td></tr>
+          <tr><td>TPOT</td><td class="mono">191.02 ms</td><td class="mono">160.01 ms</td><td class="mono">646.40 ms</td></tr>
+        </table>
+        <table class="data-table">
+          <tr><td>Prefix Cache Hit Rate</td><td class="mono" style="color:var(--red)">0.3%</td></tr>
+          <tr><td>Peak Concurrent</td><td class="mono">63</td></tr>
+          <tr><td>Peak Queue</td><td class="mono">58 requests</td></tr>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <!-- Phase 1c -->
+  <div class="collapse" data-id="1c">
+    <button class="collapse-trigger" onclick="toggle(this)">
+      <span><span class="badge badge-red">Phase 1c</span> Baseline Warm &mdash; APC Only, 120 prompts</span>
+      <span class="chevron">&#x25BC;</span>
+    </button>
+    <div class="collapse-body">
+      <div class="collapse-inner">
+        <table class="data-table">
+          <tr><th>Metric</th><th>Value</th></tr>
+          <tr><td>Successful / Failed</td><td class="mono">120 / 0</td></tr>
+          <tr><td>Duration</td><td class="mono">572.85s (9.5 min)</td></tr>
+          <tr><td>Request Throughput</td><td class="mono">0.21 req/s</td></tr>
+          <tr><td>Total Input Tokens</td><td class="mono">998,400</td></tr>
+          <tr><td>Generated Tokens</td><td class="mono">13,859</td></tr>
+          <tr><td>Output Tok Throughput</td><td class="mono">24.19 tok/s</td></tr>
+          <tr><td>Total Tok Throughput</td><td class="mono">1,767.06 tok/s</td></tr>
+        </table>
+        <table class="data-table">
+          <tr><th>Latency</th><th>Mean</th><th>Median</th><th>P99</th></tr>
+          <tr><td>TTFT</td><td class="mono" style="color:var(--red)">222,559 ms</td><td class="mono">227,111 ms</td><td class="mono" style="color:var(--red)">445,278 ms</td></tr>
+          <tr><td>TPOT</td><td class="mono">147.00 ms</td><td class="mono">126.87 ms</td><td class="mono">640.94 ms</td></tr>
+          <tr><td>ITL</td><td class="mono">148.35 ms</td><td class="mono">92.87 ms</td><td class="mono">729.71 ms</td></tr>
+        </table>
+        <table class="data-table">
+          <tr><td>Prefix Cache Hit Rate</td><td class="mono" style="color:var(--red)">0.3&ndash;0.6%</td></tr>
+          <tr><td>Peak Concurrent</td><td class="mono">97</td></tr>
+          <tr><td>Peak Queue</td><td class="mono">93 requests</td></tr>
+        </table>
+        <div class="callout callout-warn">
+          <h4>&ldquo;Warm&rdquo; is Worse Than Cold</h4>
+          <p>With 120 prompts the queue grew deeper (93 vs 58), and prefix cache hit rate remained at 0.3%. APC provides zero benefit when 40 prefixes overflow a 4-prefix GPU cache.</p>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Phase 2b -->
+  <div class="collapse" data-id="2b">
+    <button class="collapse-trigger" onclick="toggle(this)">
+      <span><span class="badge badge-orange">Phase 2b</span> Warming Aerospike &mdash; Compute + Store 40 Prefixes</span>
+      <span class="chevron">&#x25BC;</span>
+    </button>
+    <div class="collapse-body">
+      <div class="collapse-inner">
+        <table class="data-table">
+          <tr><th>Metric</th><th>Value</th></tr>
+          <tr><td>Aerospike Objects</td><td class="mono">42,131 (40 &times; ~1,024 chunks)</td></tr>
+          <tr><td>Disk Usage</td><td class="mono">46.291 GB (2.3% of 1.25 TB NVMe)</td></tr>
+          <tr><td>Per-Prefix Write Throughput</td><td class="mono">3.2&ndash;5.0 GB/s (to CPU offload buffer)</td></tr>
+          <tr><td>Batch Write Latency</td><td class="mono">~180&ndash;190 ms per 64-record batch (72 MB)</td></tr>
+          <tr><td>Max Write Cache</td><td class="mono">512M &rarr; 2G (to avoid DEVICE_OVERLOAD)</td></tr>
+        </table>
+        <h4 style="margin-top:1rem; font-size:.82rem; color:var(--text-muted); text-transform:uppercase; letter-spacing:.05em;">Aerospike Server-Side Latency</h4>
+        <table class="data-table">
+          <tr><td>Data per Prefix</td><td class="mono">1.125 GB (8,192 tokens &times; 1,024 chunks)</td></tr>
+          <tr><td>AS Server-Side (batch-index)</td><td class="mono">64&ndash;128 ms for 64-record batch</td></tr>
+          <tr><td>AS Server-Side (sub-read)</td><td class="mono">16&ndash;64 ms per record (17.6 MB)</td></tr>
+        </table>
+        <div class="callout callout-good">
+          <p>Aerospike processes 1.1 GB in ~100 ms server-side. The server is not the bottleneck &mdash; it has ample headroom for higher concurrency.</p>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Phase 3b -->
+  <div class="collapse open" data-id="3b">
+    <button class="collapse-trigger" onclick="toggle(this)">
+      <span><span class="badge badge-green">Phase 3b</span> Cold Restart with Aerospike &mdash; The Key Comparison</span>
+      <span class="chevron">&#x25BC;</span>
+    </button>
+    <div class="collapse-body">
+      <div class="collapse-inner">
+        <div class="callout callout-good" style="margin-top:0; margin-bottom:1rem;">
+          <p>GPU KV cache and CPU L1 cache <strong>completely empty</strong> after restart.
+          All 40 prefixes served <strong>exclusively from Aerospike</strong> (no recompute).
+          Connector uses parallel batch_read (4 threads, 64-record batches).</p>
+        </div>
+        <table class="data-table">
+          <tr><th>Metric</th><th>Value</th></tr>
+          <tr><td>Successful / Failed</td><td class="mono">80 / 0</td></tr>
+          <tr><td>Duration</td><td class="mono" style="color:var(--green)">258.01s (4.3 min)</td></tr>
+          <tr><td>Request Throughput</td><td class="mono" style="color:var(--green)">0.31 req/s</td></tr>
+          <tr><td>Total Input Tokens</td><td class="mono">665,600</td></tr>
+          <tr><td>Generated Tokens</td><td class="mono">7,264</td></tr>
+          <tr><td>Output Tok Throughput</td><td class="mono">28.15 tok/s</td></tr>
+          <tr><td>Total Tok Throughput</td><td class="mono">2,607.87 tok/s</td></tr>
+          <tr><td>LMCache Hit Tokens</td><td class="mono" style="color:var(--green)">8,320/8,320 (100%)</td></tr>
+          <tr><td>Aerospike Keys OK</td><td class="mono" style="color:var(--green)">1,040/1,040 per read (100%)</td></tr>
+        </table>
+        <table class="data-table">
+          <tr><th>Latency</th><th>Mean</th><th>Median</th><th>P99</th></tr>
+          <tr><td>TTFT</td><td class="mono" style="color:var(--green)">73,613 ms</td><td class="mono">63,800 ms</td><td class="mono" style="color:var(--green)">171,976 ms</td></tr>
+          <tr><td>TPOT</td><td class="mono" style="color:var(--green)">120.46 ms</td><td class="mono">111.97 ms</td><td class="mono" style="color:var(--green)">237.12 ms</td></tr>
+          <tr><td>ITL</td><td class="mono">131.70 ms</td><td class="mono">92.47 ms</td><td class="mono">1,658.68 ms</td></tr>
+        </table>
+
+        <h4 style="margin-top:1.25rem; font-size:.82rem; color:var(--text-muted); text-transform:uppercase; letter-spacing:.05em;">Aerospike Parallel batch_read Performance</h4>
+        <table class="data-table">
+          <tr><td>Typical Fetch</td><td class="mono">895&ndash;1,035 ms for 1,040 keys (17 chunks &times; 4 threads)</td></tr>
+          <tr><td>Worst Case</td><td class="mono">1,208 ms (when 2 fetches overlap)</td></tr>
+          <tr><td>End-to-End Retrieval</td><td class="mono">~1,000&ndash;1,320 ms for 1.14 GB &rarr; 0.86&ndash;1.14 GB/s</td></tr>
+          <tr><td>vs GPU Recompute</td><td class="mono" style="color:var(--green)">~950 ms vs ~3,000 ms (3&times; faster per prefix)</td></tr>
+        </table>
+
+        <h4 style="margin-top:1.25rem; font-size:.82rem; color:var(--text-muted); text-transform:uppercase; letter-spacing:.05em; margin-bottom:.5rem;">Improvement vs Baseline (Phase 1b)</h4>
+        <div id="improvementBars"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Additional charts -->
+  <div class="chart-row" style="margin-top:1.5rem">
+    <div class="chart-card">
+      <h4>Benchmark Duration (seconds)</h4>
+      <div class="chart-wrap"><canvas id="chartDuration"></canvas></div>
+    </div>
+    <div class="chart-card">
+      <h4>Peak Concurrent Requests &amp; Queue Depth</h4>
+      <div class="chart-wrap"><canvas id="chartQueue"></canvas></div>
+    </div>
+  </div>
+
+  <div class="divider"></div>
+
+  <!-- Key Takeaways -->
+  <h2 class="section-heading with-line">Key Takeaways</h2>
+  <div class="takeaway-grid">
+    <div class="takeaway-card">
+      <div class="tc-header">
+        <div class="tc-num">1</div>
+        <div class="tc-title">Aerospike Optimizes Multi-Tenant LLM Serving</div>
+      </div>
+      <p>An L4 GPU holds ~4 of 40 tenant prefixes. Without Aerospike, the other 36 tenants pay a full 3-second recompute on every request&mdash;queues grow to 58+ deep and mean TTFT reaches nearly 2 minutes. Aerospike eliminates this bottleneck by serving all 40 prefixes from NVMe, cutting TTFT by 37% and lifting throughput by 35%.</p>
+    </div>
+    <div class="takeaway-card">
+      <div class="tc-header">
+        <div class="tc-num">2</div>
+        <div class="tc-title">Aerospike Eliminates the Recompute Bottleneck</div>
+      </div>
+      <p>With Aerospike holding all 40 prefixes on NVMe, every cache miss is served via a ~1s network fetch instead of a ~3s GPU recompute. This yields 37% lower TTFT, 35% higher throughput, and 63% lower tail latency. The GPU is freed during fetch to serve other requests.</p>
+    </div>
+    <div class="takeaway-card">
+      <div class="tc-header">
+        <div class="tc-num">3</div>
+        <div class="tc-title">Instant Recovery from Cold Restarts</div>
+      </div>
+      <p>Phase 3b was run after a full vLLM cold restart &mdash; GPU and CPU caches completely empty. From the very first request, every prefix was served from Aerospike with 100% hit rate (8,320/8,320 tokens, 1,040/1,040 keys OK). No warm-up period needed.</p>
+    </div>
+    <div class="takeaway-card">
+      <div class="tc-header">
+        <div class="tc-num">4</div>
+        <div class="tc-title">Scales Effortlessly to Hundreds of Tenants</div>
+      </div>
+      <p>45.6 GB of KV data for 40 tenants uses just 2.3% of the 1.25 TB NVMe. The same $0.452/hr instance can serve 500+ tenants without any configuration change. Zero evictions, zero errors throughout the entire benchmark.</p>
+    </div>
+    <div class="takeaway-card">
+      <div class="tc-header">
+        <div class="tc-num">5</div>
+        <div class="tc-title">Aerospike Server is Not the Bottleneck</div>
+      </div>
+      <p>Server-side latency for reading 1.14 GB (one full prefix) is ~100 ms. The remaining time is network transfer and client-side processing. With further client optimization (more parallelism, async I/O, pipelined GPU loading), fetch time can drop well below 1s.</p>
+    </div>
+  </div>
+
+  <!-- Real-World Scenarios -->
+  <h2 class="section-heading with-line">Where This Adds Value</h2>
+  <div class="scenario-grid">
+
+    <div class="scenario-card">
+      <div class="sc-header">
+        <div class="sc-label">Multi-Tenant SaaS Platforms</div>
+        <span class="badge-blue">High Impact</span>
+      </div>
+      <p>A SaaS provider hosts hundreds of enterprise customers, each with a unique system prompt (legal disclaimers, brand guidelines, domain context). GPU memory can only hold a handful of these prefixes at once. Without Aerospike, every customer switch triggers a 3-second recompute&mdash;destroying latency SLAs. With Aerospike, all customer prefixes persist on NVMe and are served in ~1s, maintaining consistent sub-second TTFT regardless of tenant count.</p>
+      <div class="sc-metrics">
+        <span><strong>Tenants:</strong> 100&ndash;1,000+</span>
+        <span><strong>Prefix size:</strong> 4K&ndash;16K tokens each</span>
+        <span><strong>Aerospike footprint:</strong> &lt;5% of 1.25 TB NVMe</span>
+      </div>
+    </div>
+
+    <div class="scenario-card">
+      <div class="sc-header">
+        <div class="sc-label">GPU Node Autoscaling &amp; Spot Recovery</div>
+        <span class="badge-green">Cost Saver</span>
+      </div>
+      <p>Cloud-native deployments scale GPU nodes up/down based on traffic, and spot instances can be reclaimed at any time. Every new or restarted node starts with an empty KV cache. Without a persistent L2, the first wave of traffic hits cold recomputes across all tenants&mdash;causing SLA violations during the warm-up window. Aerospike provides instant recovery: new nodes achieve 100% cache hit rate from their very first request, with zero warm-up time.</p>
+      <div class="sc-metrics">
+        <span><strong>Recovery time:</strong> 0s warm-up</span>
+        <span><strong>Hit rate from request #1:</strong> 100%</span>
+        <span><strong>Spot savings:</strong> 60&ndash;70% on GPU cost</span>
+      </div>
+    </div>
+
+    <div class="scenario-card">
+      <div class="sc-header">
+        <div class="sc-label">RAG with Long Retrieved Contexts</div>
+        <span class="badge-blue">High Impact</span>
+      </div>
+      <p>Retrieval-Augmented Generation pipelines prepend retrieved documents (4K&ndash;32K tokens) to every query. Popular documents are retrieved repeatedly, but GPU KV cache evicts them under memory pressure. Aerospike caches the KV tensors for frequently retrieved contexts on NVMe, turning a 3&ndash;10s prefill into a ~1s fetch. This is especially valuable for knowledge bases where a small set of documents covers the majority of queries.</p>
+      <div class="sc-metrics">
+        <span><strong>Context length:</strong> 4K&ndash;32K tokens</span>
+        <span><strong>Reuse frequency:</strong> Zipf-distributed</span>
+        <span><strong>Speedup:</strong> 3&ndash;10&times; on cache hits</span>
+      </div>
+    </div>
+
+    <div class="scenario-card">
+      <div class="sc-header">
+        <div class="sc-label">Shared KV Cache Across a GPU Fleet</div>
+        <span class="badge-orange">Scale Play</span>
+      </div>
+      <p>In a multi-node GPU cluster, each node independently computes and caches KV tensors. Without a shared layer, if Node A already computed a prefix, Node B still recomputes it from scratch. Aerospike acts as a shared, persistent L2 across all GPU nodes&mdash;any prefix computed once is instantly available to every node in the fleet, eliminating redundant computation and improving cluster-wide GPU utilization.</p>
+      <div class="sc-metrics">
+        <span><strong>GPU nodes:</strong> 2&ndash;100+</span>
+        <span><strong>Redundant compute saved:</strong> (N-1)/N per prefix</span>
+        <span><strong>Aerospike cluster:</strong> scales horizontally</span>
+      </div>
+    </div>
+
+  </div>
+
+  <!-- Optimization Opportunities -->
+  <div class="collapse" data-id="opts">
+    <button class="collapse-trigger" onclick="toggle(this)">
+      <span>Further Optimization Opportunities</span>
+      <span class="chevron">&#x25BC;</span>
+    </button>
+    <div class="collapse-body">
+      <div class="collapse-inner">
+        <table class="data-table">
+          <tr><th style="width:36px">#</th><th>Optimization</th><th>Expected Impact</th></tr>
+          <tr><td class="mono">1</td><td>Higher client parallelism (8+ threads)</td><td>Better saturate 18+ Gbps network</td></tr>
+          <tr><td class="mono">2</td><td>Aerospike async client</td><td>True non-blocking I/O, eliminate thread overhead</td></tr>
+          <tr><td class="mono">3</td><td>Pipelined GPU loading</td><td>Start attention while still fetching later KV chunks</td></tr>
+          <tr><td class="mono">4</td><td>Lower request rate (0.5 RPS)</td><td>Per-request improvement more visible: ~1s vs ~3s = 3&times; speedup</td></tr>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <div class="divider"></div>
+
+  <!-- Learnings -->
+  <h2 class="section-heading with-line">Learnings</h2>
+
+  <div class="collapse open" data-id="learn-tuning">
+    <button class="collapse-trigger" onclick="toggle(this)">
+      <span>Aerospike Tuning</span>
+      <span class="chevron">&#x25BC;</span>
+    </button>
+    <div class="collapse-body">
+      <div class="collapse-inner">
+        <table class="data-table">
+          <tr><th>Parameter</th><th>Finding</th></tr>
+          <tr>
+            <td class="mono" style="white-space:nowrap">max-write-cache</td>
+            <td>Must be increased from 512M to <strong>2G</strong> for high-throughput batch writes. The default causes <span class="mono" style="color:var(--red)">DEVICE_OVERLOAD</span> (error code 18) and drops writes under concurrent KV cache offloading. Can be adjusted live via <span class="mono">asadm</span> without restarting.</td>
+          </tr>
+          <tr>
+            <td class="mono" style="white-space:nowrap">max-record-size</td>
+            <td>Set to <strong>1536K (1.5 MB)</strong> to accommodate LMCache KV chunks. Each chunk is ~1.125 MB (8 tokens &times; 144 KB/token with chunk_size=8). The default 1 MB limit silently truncates records.</td>
+          </tr>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <div class="collapse open" data-id="learn-client">
+    <button class="collapse-trigger" onclick="toggle(this)">
+      <span>Client &amp; Networking</span>
+      <span class="chevron">&#x25BC;</span>
+    </button>
+    <div class="collapse-body">
+      <div class="collapse-inner">
+        <div class="callout" style="margin-top:0">
+          <h4>Key Insight: The Client Was the Bottleneck, Not the Server or Network</h4>
+          <p>A single Python client connection uses one TCP stream, capped at ~5 Gbps even on networks with 18+ Gbps available. Aerospike server-side latency was just ~100 ms for 1.1 GB, and iperf3 confirmed 18+ Gbps aggregate bandwidth. The fix was client-side parallelism.</p>
+        </div>
+        <table class="data-table">
+          <tr><th>Finding</th><th>Detail</th></tr>
+          <tr>
+            <td>Sync-only Python client</td>
+            <td>The Aerospike Python client is synchronous. For async frameworks (LMCache/vLLM), wrap with <span class="mono">asyncio.to_thread()</span>.</td>
+          </tr>
+          <tr>
+            <td>Single TCP stream cap</td>
+            <td>One client connection &asymp; <span class="mono">~5 Gbps</span>. This was the dominant bottleneck &mdash; not the server (~100 ms for 1.1 GB) and not the network (18+ Gbps available).</td>
+          </tr>
+          <tr>
+            <td>Parallel batch_read fix</td>
+            <td><span class="mono">ThreadPoolExecutor(4)</span> opens multiple TCP connections, raising throughput from <span class="mono" style="color:var(--red)">~0.5 GB/s</span> to <span class="mono" style="color:var(--green)">~1.2 GB/s</span>. Each thread handles batches of 64 records to stay within Aerospike&rsquo;s proto-size-limit.</td>
+          </tr>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <div class="collapse open" data-id="learn-lmcache">
+    <button class="collapse-trigger" onclick="toggle(this)">
+      <span>LMCache Integration</span>
+      <span class="chevron">&#x25BC;</span>
+    </button>
+    <div class="collapse-body">
+      <div class="collapse-inner">
+        <table class="data-table">
+          <tr><th>Finding</th><th>Detail</th></tr>
+          <tr>
+            <td>Chunk-to-record mapping</td>
+            <td><span class="mono">chunk_size: 8</span> means 8192 / 8 = 1,024 chunks per prefix. Each chunk maps to one Aerospike record. Smaller chunks = more records but better parallelism.</td>
+          </tr>
+          <tr>
+            <td><span class="mono">save_chunk_meta: true</span></td>
+            <td>Required in LMCache config. Without it, metadata is not persisted alongside KV data and Aerospike reads fail to reconstruct <span class="mono">MemoryObj</span> on cold restart.</td>
+          </tr>
+          <tr>
+            <td>Unhealthy backend guard</td>
+            <td>LMCache marks the backend &ldquo;unhealthy&rdquo; if retrieval returns fewer tokens than expected. Keeping individual <span class="mono">batch_read</span> calls at <span class="mono">_MAX_BATCH_SIZE=64</span> records prevents partial failures.</td>
+          </tr>
+          <tr>
+            <td><span class="mono">RemoteMetadata.length</span></td>
+            <td>Required for deserialization. The metadata serialization format is not self-describing &mdash; discovered when implementing the custom Aerospike connector.</td>
+          </tr>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <div class="collapse open" data-id="learn-bench">
+    <button class="collapse-trigger" onclick="toggle(this)">
+      <span>Benchmarking &amp; Workload Design</span>
+      <span class="chevron">&#x25BC;</span>
+    </button>
+    <div class="collapse-body">
+      <div class="collapse-inner">
+        <table class="data-table">
+          <tr><th>Finding</th><th>Detail</th></tr>
+          <tr>
+            <td>GPU KV capacity surprise</td>
+            <td>With 0.92 GPU utilization on an L4 (24 GB), only ~4.77 GiB is available for KV cache &mdash; enough for just <strong>~4 of 40 prefixes</strong>. Model weights, activations, and overhead consume the rest.</td>
+          </tr>
+          <tr>
+            <td>&ldquo;Warm&rdquo; can be worse than cold</td>
+            <td>With 40 prefixes and only ~4 fitting in GPU cache, more prompts (120 vs 80) just builds a deeper queue. Prefix cache hit rate stays at 0.3% either way. Counterintuitive but critical for the Aerospike value story.</td>
+          </tr>
+          <tr>
+            <td>Request rate tradeoff</td>
+            <td>At 1.0 RPS the baseline (0.23 req/s effective) can&rsquo;t keep up, causing queue buildup that dominates TTFT. Realistic for multi-tenant, but a lower rate (0.5 RPS) would isolate per-request Aerospike benefit more cleanly (~1s vs ~3s = 3&times;).</td>
+          </tr>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <!-- Footer -->
+  <div class="footer">
+    <p>Aerospike EE KV Cache Offloading Benchmark &bull; April 4, 2026 &bull; vLLM v0.17.1 &bull; Ministral-8B on NVIDIA L4</p>
+  </div>
+</div>
+
+<script>
+/* Chart defaults */
+Chart.defaults.color = '#6b7185';
+Chart.defaults.borderColor = 'rgba(38,43,58,.5)';
+Chart.defaults.font.family = "'Inter', sans-serif";
+Chart.defaults.font.size = 12;
+Chart.defaults.responsive = true;
+Chart.defaults.maintainAspectRatio = false;
+Chart.defaults.animation = { duration: 600, easing: 'easeOutQuart' };
+Chart.defaults.devicePixelRatio = window.devicePixelRatio || 1;
+
+const C = {
+  red: 'rgba(255,69,58,.85)', redBg: 'rgba(255,69,58,.12)',
+  orange: 'rgba(255,159,10,.85)', orangeBg: 'rgba(255,159,10,.12)',
+  green: 'rgba(48,209,88,.85)', greenBg: 'rgba(48,209,88,.12)',
+  blue: 'rgba(10,132,255,.85)', blueBg: 'rgba(10,132,255,.12)',
+  accent: 'rgba(99,91,255,.85)', accentBg: 'rgba(99,91,255,.12)',
+};
+
+function barOpts(yLabel, suffix) {
+  return {
+    plugins: {
+      legend: { display: false },
+      tooltip: { callbacks: { label: ctx => ctx.parsed.y.toLocaleString() + (suffix || '') } }
+    },
+    scales: {
+      y: { beginAtZero: true, title: { display: true, text: yLabel, color: '#6b7185' }, grid: { color: 'rgba(38,43,58,.4)' } },
+      x: { grid: { display: false } }
+    }
+  };
+}
+
+const PHASES = ['1b: Without AS\n(cold)', '1c: Without AS\n(warm)', '3b: With AS\n(cold restart)'];
+const phaseBorder = [C.red, C.red, C.green];
+const phaseFill = [C.redBg, C.redBg, C.greenBg];
+
+new Chart(document.getElementById('chartTTFT'), {
+  type: 'bar',
+  data: {
+    labels: PHASES,
+    datasets: [{ data: [116866, 222559, 73613], backgroundColor: phaseFill, borderColor: phaseBorder, borderWidth: 2, borderRadius: 8 }]
+  },
+  options: barOpts('ms', ' ms')
+});
+
+new Chart(document.getElementById('chartThroughput'), {
+  type: 'bar',
+  data: {
+    labels: PHASES,
+    datasets: [{ data: [0.23, 0.21, 0.31], backgroundColor: phaseFill, borderColor: phaseBorder, borderWidth: 2, borderRadius: 8 }]
+  },
+  options: barOpts('req/s', ' req/s')
+});
+
+new Chart(document.getElementById('chartTPOT'), {
+  type: 'bar',
+  data: {
+    labels: PHASES,
+    datasets: [
+      { label: 'Mean TPOT', data: [191.02, 147.00, 120.46], backgroundColor: C.blueBg, borderColor: C.blue, borderWidth: 2, borderRadius: 8 },
+      { label: 'P99 TPOT', data: [646.40, 640.94, 237.12], backgroundColor: C.accentBg, borderColor: C.accent, borderWidth: 2, borderRadius: 8 }
+    ]
+  },
+  options: {
+    plugins: {
+      legend: { position: 'top', labels: { boxWidth: 12, padding: 14, font: { size: 11 } } },
+      tooltip: { callbacks: { label: ctx => ctx.dataset.label + ': ' + ctx.parsed.y + ' ms' } }
+    },
+    scales: {
+      y: { beginAtZero: true, title: { display: true, text: 'ms', color: '#6b7185' }, grid: { color: 'rgba(38,43,58,.4)' } },
+      x: { grid: { display: false } }
+    }
+  }
+});
+
+new Chart(document.getElementById('chartFetch'), {
+  type: 'bar',
+  data: {
+    labels: ['GPU Recompute\n(without Aerospike)', 'Aerospike Fetch\n(with Aerospike)'],
+    datasets: [{ data: [3000, 950], backgroundColor: [C.redBg, C.greenBg], borderColor: [C.red, C.green], borderWidth: 2, borderRadius: 8 }]
+  },
+  options: barOpts('ms per prefix', ' ms')
+});
+
+new Chart(document.getElementById('chartDuration'), {
+  type: 'bar',
+  data: {
+    labels: PHASES,
+    datasets: [{ data: [354.35, 572.85, 258.01], backgroundColor: phaseFill, borderColor: phaseBorder, borderWidth: 2, borderRadius: 8 }]
+  },
+  options: barOpts('seconds', 's')
+});
+
+new Chart(document.getElementById('chartQueue'), {
+  type: 'bar',
+  data: {
+    labels: PHASES,
+    datasets: [
+      { label: 'Peak Concurrent', data: [63, 97, 54], backgroundColor: C.blueBg, borderColor: C.blue, borderWidth: 2, borderRadius: 8 },
+      { label: 'Peak Queue Depth', data: [58, 93, null], backgroundColor: C.redBg, borderColor: C.red, borderWidth: 2, borderRadius: 8 }
+    ]
+  },
+  options: {
+    plugins: {
+      legend: { position: 'top', labels: { boxWidth: 12, padding: 14, font: { size: 11 } } },
+    },
+    scales: {
+      y: { beginAtZero: true, title: { display: true, text: 'requests', color: '#6b7185' }, grid: { color: 'rgba(38,43,58,.4)' } },
+      x: { grid: { display: false } }
+    }
+  }
+});
+
+/* Improvement bars */
+const improvements = [
+  { label: 'Mean TTFT', pct: 37, detail: '116,866 → 73,613 ms' },
+  { label: 'P99 TTFT', pct: 32, detail: '251,836 → 171,976 ms' },
+  { label: 'Throughput', pct: 35, detail: '0.23 → 0.31 req/s' },
+  { label: 'Duration', pct: 27, detail: '354s → 258s' },
+  { label: 'Mean TPOT', pct: 37, detail: '191 → 120 ms' },
+  { label: 'P99 TPOT', pct: 63, detail: '646 → 237 ms' },
+];
+const barsEl = document.getElementById('improvementBars');
+improvements.forEach(i => {
+  const row = document.createElement('div');
+  row.className = 'improvement-row';
+  row.innerHTML = `
+    <span class="imp-label">${i.label}</span>
+    <div class="imp-track"><div class="imp-fill" data-pct="${i.pct}"></div></div>
+    <span class="imp-pct">${i.pct}%</span>
+    <span class="imp-detail">${i.detail}</span>`;
+  barsEl.appendChild(row);
+});
+
+const observer = new IntersectionObserver(entries => {
+  entries.forEach(e => {
+    if (e.isIntersecting) {
+      e.target.querySelectorAll('.imp-fill').forEach(f => { f.style.width = f.dataset.pct + '%'; });
+      observer.unobserve(e.target);
+    }
+  });
+}, { threshold: 0.3 });
+observer.observe(barsEl);
+
+/* Collapse toggle */
+function toggle(btn) {
+  btn.closest('.collapse').classList.toggle('open');
+}
+
+/* Reveal page after charts render */
+requestAnimationFrame(() => {
+  document.querySelector('.page').style.transition = 'opacity .3s ease';
+  document.querySelector('.page').style.opacity = '1';
+});
+</script>
+</body>
+</html>

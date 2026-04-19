@@ -33,4 +33,9 @@ Thumbs.db
 
 # SSH keys
 *.pem
+
+# Aerospike license
+features.conf
+
+# Legacy result files
 *results.txt
